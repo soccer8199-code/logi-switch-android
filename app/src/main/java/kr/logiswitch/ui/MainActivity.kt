@@ -858,6 +858,10 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
             appendLine("연결된 외부 기기: ${snapshot.connectedPeripherals.joinToString { "${it.displayName}(${it.transportKind.shortBadge})" }.ifEmpty { "없음" }}")
             appendLine("커버/내장 입력장치: ${snapshot.coverAndTouchpadDevices.joinToString { it.displayName }.ifEmpty { "없음" }}")
             appendLine("대기 중 기기: ${snapshot.disconnectedPeripherals.joinToString { it.displayName }.ifEmpty { "없음" }}")
+            val activeMappings = buttonActions.filterValues { it != MappedAction.NONE }
+                .entries.joinToString { (code, act) -> "${KeyEvent.keyCodeToString(code)}->${act.key}" }
+                .ifEmpty { "없음" }
+            appendLine("버튼 매핑: 활성=${prefs.remapEnabled}, 접근성=${checkAccessibilityEnabled() || DiagnosticLogBus.accessibilityActive.value}, 지정=[$activeMappings]")
             val crash = DiagnosticLogBus.lastCrashSummary.value
             if (!crash.isNullOrBlank()) {
                 appendLine()

@@ -269,6 +269,9 @@ class SwitchCoordinator(private val context: Context) {
                                 noHidppCharObserved = true
                                 lastNextAction = "현재 BLE GATT에서 HID++ 특성이 노출되지 않았습니다. " +
                                     "지금은 마우스 바닥 Easy-Switch 물리 버튼으로 전환하시고, 진단 결과를 복사해 공유해 주세요."
+                            } else if (stage == BleFailureStage.CCCD_SUBSCRIPTION_FAILED) {
+                                lastNextAction = "알림(CCCD) 구독 단계에서 실패했습니다(OS 전체 차단으로 단정하지 않음). " +
+                                    "진단 결과를 복사해 return 코드와 콜백 status를 확인해 주세요."
                             } else {
                                 lastNextAction = "마우스를 깨운 뒤 다시 시도하거나, 설정 → 고급 진단에서 'BLE GATT 진단'을 실행해 주세요."
                             }
@@ -280,11 +283,22 @@ class SwitchCoordinator(private val context: Context) {
                             val session = HidppSession(tr, deviceIndex = HidppPacket.DIRECT_DEVICE_INDEX)
                             val pingRes = tr.probeHidppFraming(session)
                             if (pingRes.isFailure) {
-                                val reason = "HID++ Root Ping 응답 없음 (19B/20B 모두 시도): ${pingRes.exceptionOrNull()?.message}"
-                                lastFailureStage = "HID++ Ping 응답"
+                                val pingErr = pingRes.exceptionOrNull()
+                                val isWriteRejected = pingErr is BleWriteRejectedException
+                                val stageLabel = if (isWriteRejected) "BLE 특성 쓰기 거부" else "HID++ Ping 응답 타임아웃"
+                                val reason = if (isWriteRejected) {
+                                    "GATT 쓰기 거부/실패(응답 타임아웃 아님): ${pingErr?.message}"
+                                } else {
+                                    "HID++ Root Ping 응답 타임아웃 (19B/20B 시도): ${pingErr?.message}"
+                                }
+                                lastFailureStage = stageLabel
                                 lastFailureReason = reason
-                                lastNextAction = "GATT 특성은 열렸으나 HID++ 응답이 없습니다. 진단 결과를 복사해 공유해 주세요."
-                                recordStep("STEP 4 · HID++", "[$candTag] 실패: $reason")
+                                lastNextAction = if (isWriteRejected) {
+                                    "BLE 특성 쓰기 단계에서 거부되었습니다. 진단 결과를 복사해 API 반환 코드와 properties를 확인해 주세요."
+                                } else {
+                                    "GATT 쓰기는 완료되었으나 기기 응답이 없습니다. 진단 결과를 복사해 확인해 주세요."
+                                }
+                                recordStep("STEP 4 · HID++", "[$candTag] 실패($stageLabel): $reason")
                                 attemptResult = DeviceSwitchResult(candidate.id, candidate.displayName, targetHostIndex, false, false, reason, System.currentTimeMillis() - started)
                             } else {
                                 val ver = pingRes.getOrThrow()
