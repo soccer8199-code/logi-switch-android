@@ -356,6 +356,12 @@ object DeviceDiscoveryManager {
         false
     }
 
+    fun isLogitechDeviceName(name: String?): Boolean {
+        if (name.isNullOrBlank()) return false
+        if (isCoverOrTouchpadName(name)) return false
+        return containsAnyKeyword(name, LOGI_KEYWORDS)
+    }
+
     internal fun isCoverOrTouchpadName(name: String): Boolean {
         val upper = name.uppercase()
         return COVER_TOUCHPAD_KEYWORDS.any { upper.contains(it) }

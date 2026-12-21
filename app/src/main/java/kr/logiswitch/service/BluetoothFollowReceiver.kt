@@ -40,7 +40,9 @@ class FollowTriggerCoordinator(
         val watchedAddress: String?,
         val watchedName: String?,
         val targetHostIndex: Int?, // 0..2 or AppPreferences.FOLLOW_TARGET_CYCLE (3)
-        val debounceMs: Long
+        val debounceMs: Long,
+        val currentHostIndex: Int? = null,
+        val hostCount: Int = 3
     )
 
     private val lastExecutedMs = AtomicLong(0L)
@@ -113,12 +115,36 @@ class FollowTriggerCoordinator(
             return false to "중복 실행 방지"
         }
         lastExecutedMs.set(now)
+        val cfg = readConfig()
         val isCycle = targetHostIndex == AppPreferences.FOLLOW_TARGET_CYCLE
-        val targetText = if (isCycle) "다음 채널 순환" else "${targetHostIndex + 1}번 채널"
+
+        // Guardrail: prevent pointless same-channel switch (destination == current confirmed host)
+        if (!isCycle && cfg.currentHostIndex != null && targetHostIndex == cfg.currentHostIndex) {
+            val warn = "[$source] 목적지(${targetHostIndex + 1}번)가 현재 이 기기 채널(${cfg.currentHostIndex + 1}번)과 같아 제자리 전환을 건너뜁니다 — 다른 채널 또는 순환을 선택하세요"
+            DiagnosticLogBus.log("FOLLOW", warn)
+            DiagnosticLogBus.setLastFollowStatus(warn)
+            return false to "현재 기기와 같은 채널(${targetHostIndex + 1}번)이라 건너뜀"
+        }
+
+        val resolvedTarget = if (isCycle) {
+            val cur = cfg.currentHostIndex ?: 0
+            val count = cfg.hostCount.coerceIn(2, 3)
+            val next = (cur + 1) % count
+            DiagnosticLogBus.log("FOLLOW", "[$source] 순환 계산: 현재=${cur + 1}번 → 순환 목표=${next + 1}번 (총 ${count}채널)")
+            next
+        } else {
+            targetHostIndex
+        }
+
+        val targetText = if (isCycle) {
+            "순환(${resolvedTarget + 1}번)"
+        } else {
+            "${resolvedTarget + 1}번 채널"
+        }
         DiagnosticLogBus.log("FOLLOW", "[$source] 디바운스 완료: '$keyboardLabel' 따라가기 → $targetText 전환 실행")
 
         val (ok, detail) = try {
-            executeSwitch(targetHostIndex, isCycle)
+            executeSwitch(resolvedTarget, isCycle)
         } catch (t: Throwable) {
             false to "예외(${t.javaClass.simpleName}): ${t.message}"
         }
@@ -161,6 +187,9 @@ class BluetoothFollowReceiver : BroadcastReceiver() {
         when (action) {
             BluetoothDevice.ACTION_ACL_CONNECTED -> {
                 DeviceDiscoveryManager.onAclConnectionChanged(device.address, true)
+                kr.logiswitch.transport.HidppLiveButtonManager.onLogitechDeviceReturned(
+                    context.applicationContext, device.address, devName
+                )
                 FollowKeyboardController.onKeyboardConnected(
                     context = context.applicationContext,
                     source = "ACL_CONNECTED",
@@ -217,24 +246,23 @@ object FollowKeyboardController {
         return FollowTriggerCoordinator(
             readConfig = {
                 val prefs = AppPreferences(appCtx)
+                val liveCur = kr.logiswitch.transport.HidppLiveButtonManager.currentHostIndex.value
+                    ?: prefs.confirmedHostIndex
+                    ?: prefs.localDeviceChannelIndex
+                val liveCount = kr.logiswitch.transport.HidppLiveButtonManager.hostCount.value.coerceIn(2, 3)
                 FollowTriggerCoordinator.FollowConfig(
                     enabled = prefs.followKeyboardEnabled,
                     watchedAddress = prefs.followKeyboardAddress,
                     watchedName = prefs.followKeyboardName,
                     targetHostIndex = prefs.followTargetHostIndex,
-                    debounceMs = prefs.followDebounceMs
+                    debounceMs = prefs.followDebounceMs,
+                    currentHostIndex = liveCur,
+                    hostCount = liveCount
                 )
             },
-            executeSwitch = { targetHostIndex, isCycle ->
+            executeSwitch = { resolvedTargetHostIndex, _ ->
                 val sc = SwitchCoordinator(appCtx)
-                val outcome = if (isCycle) {
-                    val prefs = AppPreferences(appCtx)
-                    val cur = prefs.confirmedHostIndex ?: prefs.localDeviceChannelIndex ?: 0
-                    val next = (cur + 1) % 3
-                    sc.switchToHostDetailed(next, useGroup = false)
-                } else {
-                    sc.switchToHostDetailed(targetHostIndex, useGroup = false)
-                }
+                val outcome = sc.switchToHostDetailed(resolvedTargetHostIndex, useGroup = false)
                 outcome.feedback.succeeded to outcome.feedback.title
             }
         )

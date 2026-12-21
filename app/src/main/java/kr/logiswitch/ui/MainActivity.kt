@@ -182,10 +182,15 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                 intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
             }
             if (dev != null) {
+                val devName = try {
+                    dev.name?.trim()
+                } catch (_: SecurityException) {
+                    null
+                }
                 when (action) {
                     BluetoothDevice.ACTION_ACL_CONNECTED -> {
                         DeviceDiscoveryManager.onAclConnectionChanged(dev.address, true)
-                        HidppLiveButtonManager.syncIfNeeded(this@MainActivity, dev.address)
+                        HidppLiveButtonManager.onLogitechDeviceReturned(this@MainActivity, dev.address, devName)
                     }
                     BluetoothDevice.ACTION_ACL_DISCONNECTED ->
                         DeviceDiscoveryManager.onAclConnectionChanged(dev.address, false)
@@ -314,6 +319,10 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
         val hidppLiveConnected by HidppLiveButtonManager.liveConnected.collectAsState()
         val activeDivertedCids by HidppLiveButtonManager.activeDivertedCids.collectAsState()
         val discoveredControls by HidppLiveButtonManager.discoveredControls.collectAsState()
+        val liveVerifiedCap by HidppLiveButtonManager.verifiedCapability.collectAsState()
+        val liveCurrentHost by HidppLiveButtonManager.currentHostIndex.collectAsState()
+        val effectiveCapability = if (liveVerifiedCap != HidppControlCapability.UNKNOWN) liveVerifiedCap else hidppCapability
+        val effectiveConfirmedHost = liveCurrentHost ?: confirmedHostIndex
         val a11yActive = isAccessibilityEnabled || a11yLive
 
         Scaffold(
@@ -352,11 +361,11 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                 0 -> DevicesScreen(
                     snapshot = snapshot,
                     channelNames = channelNames,
-                    confirmedHostIndex = confirmedHostIndex,
+                    confirmedHostIndex = effectiveConfirmedHost,
                     localDeviceChannelIndex = localDeviceChannelIndex,
                     switchingHostIndex = switchingHostIndex,
                     lastSwitchFeedback = lastSwitchFeedback,
-                    hidppCapability = hidppCapability,
+                    hidppCapability = effectiveCapability,
                     hasBtPermission = hasBtPermission,
                     isAccessibilityEnabled = a11yActive,
                     updateAvailable = updateState.updateAvailable,
@@ -771,10 +780,14 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                     hidppCapability = HidppControlCapability.AVAILABLE_USB
                 }
                 // Automatically start/sync live 0x1B04 BLE button listener when a Logitech BLE mouse is connected
-                val logiBleAddr = snap.connectedPeripherals
-                    .firstOrNull { it.isLogitech && !it.bleAddress.isNullOrBlank() }?.bleAddress
-                if (logiBleAddr != null) {
-                    HidppLiveButtonManager.syncIfNeeded(this@MainActivity, logiBleAddr)
+                val logiEntry = snap.connectedPeripherals
+                    .firstOrNull { it.isLogitech && !it.bleAddress.isNullOrBlank() }
+                if (logiEntry != null) {
+                    HidppLiveButtonManager.syncIfNeeded(
+                        this@MainActivity,
+                        logiEntry.bleAddress,
+                        deviceName = logiEntry.displayName
+                    )
                 }
             }.onFailure { t ->
                 DiagnosticLogBus.log("SCAN", "기기 새로고침 예외(${t.javaClass.simpleName}): ${t.message}")
@@ -963,8 +976,12 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
 
     private fun copyDiagnosticsToClipboard() {
         val rawReport = buildString {
+            val liveCap = HidppLiveButtonManager.verifiedCapability.value
+            val effectiveCap = if (liveCap != HidppControlCapability.UNKNOWN) liveCap else hidppCapability
+            val proto = HidppLiveButtonManager.verifiedProtocolVersion.value
+            val capText = if (proto != null) "$effectiveCap ($proto)" else "$effectiveCap"
             appendLine("=== LogiSwitch v${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE}) ===")
-            appendLine("HID++ 제어 상태: $hidppCapability")
+            appendLine("HID++ 제어 상태: $capText")
             appendLine("연결된 외부 기기: ${snapshot.connectedPeripherals.joinToString { "${it.displayName}(${it.transportKind.shortBadge})" }.ifEmpty { "없음" }}")
             appendLine("커버/내장 입력장치: ${snapshot.coverAndTouchpadDevices.joinToString { it.displayName }.ifEmpty { "없음" }}")
             appendLine("대기 중 기기: ${snapshot.disconnectedPeripherals.joinToString { it.displayName }.ifEmpty { "없음" }}")

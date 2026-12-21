@@ -43,10 +43,11 @@ class HidppButtonEventProcessor(
 
     /**
      * Synchronizes 0x1B04 diverts with current user mappings:
-     * - Enables divert (flags=0x03) for all mapped divertable non-primary buttons.
+     * - Enables divert (flags=0x03) for newly mapped divertable non-primary buttons.
+     * - Skips already-active diverts unless [forceReapply] is true (e.g., after 0x1D4B reconnect).
      * - Disables divert (flags=0x02) for previously diverted buttons now set to NONE.
      */
-    fun applyMappedDiverts(controls: List<ReprogControlInfo>): List<Int> {
+    fun applyMappedDiverts(controls: List<ReprogControlInfo>, forceReapply: Boolean = false): List<Int> {
         val desired = LinkedHashSet<Int>()
         for (c in controls) {
             if (!c.isDivertable || c.isProtectedPrimaryClick) continue
@@ -64,15 +65,18 @@ class HidppButtonEventProcessor(
             activeMappedDiverts.remove(cid)
         }
 
-        // Divert desired mapped buttons
-        val diverted = mutableListOf<Int>()
+        // Divert desired mapped buttons (skip already-diverted CIDs to avoid redundant BLE writes)
+        val newlyDiverted = mutableListOf<Int>()
         for (cid in desired) {
+            if (!forceReapply && activeMappedDiverts.contains(cid)) {
+                continue
+            }
             if (setDivert(cid, true).isSuccess) {
                 activeMappedDiverts += cid
-                diverted += cid
+                newlyDiverted += cid
             }
         }
-        return diverted
+        return newlyDiverted
     }
 
     /**
@@ -206,6 +210,11 @@ object HidppLiveButtonManager {
     @Volatile
     private var processor: HidppButtonEventProcessor? = null
 
+    private const val PEER_USER_SUPPRESS_MS = 12_000L
+
+    @Volatile
+    private var suppressAutoReconnectUntilMs: Long = 0L
+
     @Volatile
     var systemActionHandler: ((MappedAction) -> Boolean)? = null
 
@@ -218,23 +227,91 @@ object HidppLiveButtonManager {
     private val _liveConnected = MutableStateFlow(false)
     val liveConnected: StateFlow<Boolean> = _liveConnected.asStateFlow()
 
+    private val _verifiedCapability = MutableStateFlow(kr.logiswitch.data.HidppControlCapability.UNKNOWN)
+    val verifiedCapability: StateFlow<kr.logiswitch.data.HidppControlCapability> = _verifiedCapability.asStateFlow()
+
+    private val _verifiedProtocolVersion = MutableStateFlow<String?>(null)
+    val verifiedProtocolVersion: StateFlow<String?> = _verifiedProtocolVersion.asStateFlow()
+
+    private val _currentHostIndex = MutableStateFlow<Int?>(null)
+    val currentHostIndex: StateFlow<Int?> = _currentHostIndex.asStateFlow()
+
+    private val _hostCount = MutableStateFlow(3)
+    val hostCount: StateFlow<Int> = _hostCount.asStateFlow()
+
     /** Shared debounce timestamp so Accessibility KeyEvent & HID++ 0x1B04 don't double-fire. */
     val lastHidppTriggerMs = AtomicLong(0L)
+
+    /** Pure testable filter: ONLY Logitech devices may open a live HID++ GATT session. */
+    internal fun shouldAllowLiveGattConnect(deviceName: String?): Boolean {
+        return DeviceDiscoveryManager.isLogitechDeviceName(deviceName)
+    }
+
+    /** Pure testable reconnect suppression check after status=19 (PEER_USER) or intentional CHANGE_HOST. */
+    internal fun isReconnectSuppressed(nowMs: Long, explicitReturnEvent: Boolean): Boolean {
+        if (explicitReturnEvent) return false
+        return nowMs < suppressAutoReconnectUntilMs
+    }
+
+    internal fun markIntentionalHostSwitchAway(nowMs: Long = System.currentTimeMillis()) {
+        suppressAutoReconnectUntilMs = nowMs + PEER_USER_SUPPRESS_MS
+    }
+
+    internal fun clearReconnectSuppression() {
+        suppressAutoReconnectUntilMs = 0L
+    }
+
+    internal fun updateVerifiedStateForTest(
+        capability: kr.logiswitch.data.HidppControlCapability,
+        protocolVersion: String?,
+        hostIdx: Int?,
+        totalHosts: Int
+    ) {
+        _verifiedCapability.value = capability
+        _verifiedProtocolVersion.value = protocolVersion
+        _currentHostIndex.value = hostIdx
+        _hostCount.value = totalHosts.coerceIn(1, 3)
+        liveCurrentHostIndex = hostIdx
+        liveHostCount = totalHosts.coerceIn(1, 3)
+    }
+
+    /**
+     * Called when a Logitech device explicitly returns (ACL_CONNECTED / HID_HOST_CONNECTED / InputDeviceAdded).
+     * Clears post-switch suppression and reconnects immediately.
+     */
+    fun onLogitechDeviceReturned(context: Context, bleAddress: String?, deviceName: String?) {
+        if (!shouldAllowLiveGattConnect(deviceName)) return
+        clearReconnectSuppression()
+        syncIfNeeded(context, bleAddress, deviceName = deviceName, forceConnect = false, explicitReturnEvent = true)
+    }
 
     /**
      * Bridges any legacy preset keyCode mappings to CIDs and ensures the live 00010001 BLE listener
      * is connected and diverting mapped CIDs whenever remapEnabled == true.
+     * Strictly rejects non-Logitech devices (e.g., BT5.0Keyboard, LE Audio).
      */
-    fun syncIfNeeded(context: Context, bleAddress: String?, forceConnect: Boolean = false) {
+    fun syncIfNeeded(
+        context: Context,
+        bleAddress: String?,
+        deviceName: String? = null,
+        forceConnect: Boolean = false,
+        explicitReturnEvent: Boolean = false
+    ) {
         val prefs = AppPreferences(context)
         val bridged = prefs.bridgeLegacyKeyMappingsToCids()
         if (bridged > 0) {
             DiagnosticLogBus.log("HID++-BTN", "기존 키 매핑 ${bridged}건을 HID++ CID 매핑으로 자동 연동했습니다.")
         }
         if (bleAddress.isNullOrBlank()) return
+        if (deviceName != null && !shouldAllowLiveGattConnect(deviceName)) {
+            // Never open GATT to BT5.0Keyboard, earbuds, or unnamed LE Audio devices!
+            return
+        }
+        if (!forceConnect && isReconnectSuppressed(System.currentTimeMillis(), explicitReturnEvent)) {
+            return
+        }
         val hasMappedCids = prefs.remapEnabled && prefs.getAllMappedCids().isNotEmpty()
         if (!hasMappedCids && !forceConnect) {
-            // If already connected and user cleared all mappings, un-divert cleanly
             if (activeTransport != null) {
                 scope.launch {
                     synchronized(lock) {
@@ -265,9 +342,11 @@ object HidppLiveButtonManager {
                 return null
             }
             DiagnosticLogBus.log("HID++-BTN", "기존 라이브 BLE 세션 재사용 → CHANGE_HOST(0x1814) ${targetHostIndex + 1}번 전송")
+            markIntentionalHostSwitchAway()
             val outcome = session.setCurrentHost(targetHostIndex)
             if (outcome is HostSwitchOutcome.Switched) {
                 liveCurrentHostIndex = targetHostIndex
+                _currentHostIndex.value = targetHostIndex
             }
             return outcome
         }
@@ -346,18 +425,32 @@ object HidppLiveButtonManager {
                 return
             }
 
+            // Publish verified BLE Vendor HID++ state immediately so UI never stays UNKNOWN
+            val proto = ping.getOrThrow()
+            _verifiedCapability.value = if (transport.isVendorService) {
+                kr.logiswitch.data.HidppControlCapability.BLE_VENDOR_HIDPP
+            } else {
+                kr.logiswitch.data.HidppControlCapability.AVAILABLE_BLE
+            }
+            _verifiedProtocolVersion.value = "v${proto.major}.${proto.minor}"
+
             // Read real host count & current host index from 0x1815 HOSTS_INFO or 0x1814 CHANGE_HOST
             session.getHostsInfo().onSuccess { hi ->
                 liveHostCount = hi.hostCount.coerceIn(1, 3)
                 liveCurrentHostIndex = hi.currentHostIndex.coerceIn(0, 2)
-                if (prefs.localDeviceChannelIndex == null) {
-                    prefs.localDeviceChannelIndex = liveCurrentHostIndex
-                }
+                _hostCount.value = liveHostCount
+                _currentHostIndex.value = liveCurrentHostIndex
+                prefs.confirmedHostIndex = liveCurrentHostIndex
+                prefs.localDeviceChannelIndex = liveCurrentHostIndex
                 DiagnosticLogBus.log("HID++-BTN", "HOSTS_INFO(0x1815): 현재 ${hi.currentHostIndex + 1} / 총 ${hi.hostCount}개 채널")
             }.onFailure {
                 session.getHostInfo().onSuccess { ci ->
                     liveHostCount = ci.hostCount.coerceIn(1, 3)
                     liveCurrentHostIndex = ci.currentHostIndex.coerceIn(0, 2)
+                    _hostCount.value = liveHostCount
+                    _currentHostIndex.value = liveCurrentHostIndex
+                    prefs.confirmedHostIndex = liveCurrentHostIndex
+                    prefs.localDeviceChannelIndex = liveCurrentHostIndex
                     DiagnosticLogBus.log("HID++-BTN", "CHANGE_HOST(0x1814) getHostInfo: 현재 ${ci.currentHostDisplayNumber} / 총 ${ci.hostCount}개 채널")
                 }
             }
@@ -391,12 +484,14 @@ object HidppLiveButtonManager {
                 setDivert = { cid, divert -> session.setCidDivert(featIdx, cid, divert) },
                 onSwitchHost = { hostIdx ->
                     lastHidppTriggerMs.set(System.currentTimeMillis())
+                    markIntentionalHostSwitchAway()
                     scope.launch {
                         DiagnosticLogBus.log("HID++-BTN", "0x1B04 트리거 → 0x1814 CHANGE_HOST(${hostIdx + 1}번) 즉시 전송")
                         val out = session.setCurrentHost(hostIdx)
                         if (out is HostSwitchOutcome.Switched) {
                             prefs.confirmedHostIndex = hostIdx
                             liveCurrentHostIndex = hostIdx
+                            _currentHostIndex.value = hostIdx
                             DiagnosticLogBus.log("HID++-BTN", "호스트 ${hostIdx + 1}번 전환 성공: ${out.detail}")
                         } else if (out is HostSwitchOutcome.Failed) {
                             DiagnosticLogBus.log("HID++-BTN", "호스트 ${hostIdx + 1}번 전환 실패: ${out.reason}")
@@ -405,6 +500,7 @@ object HidppLiveButtonManager {
                 },
                 onCycleHost = {
                     lastHidppTriggerMs.set(System.currentTimeMillis())
+                    markIntentionalHostSwitchAway()
                     val count = liveHostCount.coerceIn(2, 3)
                     val cur = liveCurrentHostIndex ?: prefs.confirmedHostIndex ?: prefs.localDeviceChannelIndex ?: 0
                     val next = (cur + 1) % count
@@ -414,6 +510,7 @@ object HidppLiveButtonManager {
                         if (out is HostSwitchOutcome.Switched) {
                             prefs.confirmedHostIndex = next
                             liveCurrentHostIndex = next
+                            _currentHostIndex.value = next
                             DiagnosticLogBus.log("HID++-BTN", "순환 전환(${next + 1}번) 성공: ${out.detail}")
                         } else if (out is HostSwitchOutcome.Failed) {
                             DiagnosticLogBus.log("HID++-BTN", "순환 전환(${next + 1}번) 실패: ${out.reason}")
@@ -434,7 +531,7 @@ object HidppLiveButtonManager {
                 ) {
                     scope.launch {
                         DiagnosticLogBus.log("HID++-BTN", "0x1D4B 기기 복귀 감지 → 저장된 0x1B04 divert 재적용")
-                        val reapplied = proc.applyMappedDiverts(_discoveredControls.value)
+                        val reapplied = proc.applyMappedDiverts(_discoveredControls.value, forceReapply = true)
                         _activeDivertedCids.value = proc.getActiveDivertedCids()
                         DiagnosticLogBus.log("HID++-BTN", "복귀 재적용 완료: ${reapplied.joinToString { "0x%04X".format(it) }.ifEmpty { "없음" }}")
                     }
@@ -442,7 +539,12 @@ object HidppLiveButtonManager {
             }
 
             transport.onDisconnected = { status ->
-                DiagnosticLogBus.log("HID++-BTN", "라이브 BLE 세션 연결 해제됨 (status=$status)")
+                if (status == 19) {
+                    markIntentionalHostSwitchAway()
+                    DiagnosticLogBus.log("HID++-BTN", "마우스가 다른 호스트로 전환되어 연결 종료됨 (status=19 PEER_USER) — 즉시 재연결 생략, 복귀 이벤트 대기")
+                } else {
+                    DiagnosticLogBus.log("HID++-BTN", "라이브 BLE 세션 연결 해제됨 (status=$status)")
+                }
                 _liveConnected.value = false
                 _activeDivertedCids.value = emptySet()
             }

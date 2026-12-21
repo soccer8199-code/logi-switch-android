@@ -245,13 +245,14 @@ fun DevicesScreen(
             }
         }
 
-        // 6. Keyboard Sync Card (Real-time connection status + 1/2/3/Cycle + Test button)
+        // 6. Keyboard Sync Card (Real-time connection status + guardrails + 1/2/3/Cycle + Test button)
         item {
             val watchedKeyboardConnected = snapshot.connectedPeripherals.any { dev ->
                 dev.displayName.equals(followKeyboardName, ignoreCase = true)
             }
             KeyboardSyncCard(
                 channelNames = channelNames,
+                currentDeviceChannelIndex = confirmedHostIndex ?: localDeviceChannelIndex,
                 followKeyboardEnabled = followKeyboardEnabled,
                 followKeyboardName = followKeyboardName,
                 watchedKeyboardConnected = watchedKeyboardConnected,
@@ -785,6 +786,7 @@ private fun PeripheralStatusCard(
 @Composable
 private fun KeyboardSyncCard(
     channelNames: List<String>,
+    currentDeviceChannelIndex: Int?,
     followKeyboardEnabled: Boolean,
     followKeyboardName: String,
     watchedKeyboardConnected: Boolean,
@@ -853,6 +855,33 @@ private fun KeyboardSyncCard(
             )
         }
 
+        // Prominent warning banner when Follow is ON but watched keyboard is NOT currently connected
+        if (followKeyboardEnabled && !watchedKeyboardConnected) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(LogiColors.Amber.copy(alpha = 0.12f))
+                    .border(1.dp, LogiColors.Amber.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+                    .padding(horizontal = 10.dp, vertical = 8.dp)
+            ) {
+                Text(
+                    text = "○ 한무무 미연결 — 먼저 키보드를 이 기기에 연결해야 이탈 감지가 작동합니다",
+                    color = LogiColors.Amber,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    lineHeight = 15.sp
+                )
+            }
+        }
+
+        Text(
+            text = "키보드가 끊기면 마우스가 넘어갈 목적지 채널",
+            color = LogiColors.TextSecondary,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Medium
+        )
+
         // Target channel chips: 1 / 2 / 3 / 순환
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -867,30 +896,62 @@ private fun KeyboardSyncCard(
             )
             for ((idx, label) in targets) {
                 val selected = followTargetHostIndex == idx
-                Box(
+                val isCurrentDevice = currentDeviceChannelIndex != null && idx == currentDeviceChannelIndex
+                Column(
                     modifier = Modifier
                         .weight(1f)
                         .clip(RoundedCornerShape(10.dp))
-                        .background(if (selected) LogiColors.Cyan.copy(alpha = 0.18f) else LogiColors.Elevated)
+                        .background(
+                            when {
+                                selected && isCurrentDevice -> LogiColors.Amber.copy(alpha = 0.16f)
+                                selected -> LogiColors.Cyan.copy(alpha = 0.18f)
+                                else -> LogiColors.Elevated
+                            }
+                        )
                         .border(
                             1.dp,
-                            if (selected) LogiColors.Cyan else LogiColors.Border,
+                            when {
+                                selected && isCurrentDevice -> LogiColors.Amber
+                                selected -> LogiColors.Cyan
+                                else -> LogiColors.Border
+                            },
                             RoundedCornerShape(10.dp)
                         )
                         .clickable { onSelectFollowTargetHost(idx) }
-                        .padding(vertical = 8.dp, horizontal = 4.dp),
-                    contentAlignment = Alignment.Center
+                        .padding(vertical = 7.dp, horizontal = 4.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     Text(
                         text = label,
-                        color = if (selected) LogiColors.Cyan else LogiColors.TextSecondary,
+                        color = when {
+                            selected && isCurrentDevice -> LogiColors.Amber
+                            selected -> LogiColors.Cyan
+                            else -> LogiColors.TextSecondary
+                        },
                         fontSize = 11.sp,
                         fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
+                    if (isCurrentDevice) {
+                        Text(
+                            text = "이 기기",
+                            color = LogiColors.Mint,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
                 }
             }
+        }
+
+        if (currentDeviceChannelIndex != null && followTargetHostIndex == currentDeviceChannelIndex) {
+            Text(
+                text = "⚠ 현재 기기와 같은 채널(${currentDeviceChannelIndex + 1}번)이라 제자리 전환됩니다 — 다른 채널이나 '순환'을 선택하세요",
+                color = LogiColors.Amber,
+                fontSize = 11.sp,
+                lineHeight = 15.sp
+            )
         }
 
         // Secondary action row: Keyboard picker + Test Follow Switch Now

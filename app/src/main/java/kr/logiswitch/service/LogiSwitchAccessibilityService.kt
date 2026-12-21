@@ -176,9 +176,15 @@ class LogiSwitchAccessibilityService : AccessibilityService() {
         serviceScope.launch {
             runCatching {
                 val snap = coordinator.refreshSnapshot()
-                val logiAddr = snap.connectedPeripherals
-                    .firstOrNull { it.isLogitech && !it.bleAddress.isNullOrBlank() }?.bleAddress
-                kr.logiswitch.transport.HidppLiveButtonManager.syncIfNeeded(this@LogiSwitchAccessibilityService, logiAddr)
+                val logiEntry = snap.connectedPeripherals
+                    .firstOrNull { it.isLogitech && !it.bleAddress.isNullOrBlank() }
+                if (logiEntry != null) {
+                    kr.logiswitch.transport.HidppLiveButtonManager.syncIfNeeded(
+                        this@LogiSwitchAccessibilityService,
+                        logiEntry.bleAddress,
+                        deviceName = logiEntry.displayName
+                    )
+                }
             }
         }
         DiagnosticLogBus.log("A11Y", "LogiSwitch 접근성 서비스 연결됨 (버튼 리매핑 활성)")
