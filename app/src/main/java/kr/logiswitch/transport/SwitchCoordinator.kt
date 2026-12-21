@@ -1,6 +1,10 @@
 package kr.logiswitch.transport
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.core.content.ContextCompat
 import kr.logiswitch.data.AppPreferences
 import kr.logiswitch.data.DeviceDiscoverySnapshot
 import kr.logiswitch.data.DiagnosticLogBus
@@ -8,12 +12,11 @@ import kr.logiswitch.data.HidppControlCapability
 import kr.logiswitch.data.LogiDeviceEntry
 import kr.logiswitch.data.SwitchExecutionFeedback
 import kr.logiswitch.data.TransportKind
-import kr.logiswitch.engine.GroupDeviceTarget
+import kr.logiswitch.engine.DeviceSwitchResult
 import kr.logiswitch.engine.GroupSwitchReport
 import kr.logiswitch.engine.HidppPacket
 import kr.logiswitch.engine.HidppSession
-import kr.logiswitch.engine.MultiDeviceGroupSwitcher
-import java.io.Closeable
+import kr.logiswitch.engine.HostSwitchOutcome
 
 data class SwitchAttemptOutcome(
     val report: GroupSwitchReport,
@@ -23,11 +26,16 @@ data class SwitchAttemptOutcome(
 
 /**
  * Coordinates real-time BLE/USB/InputDevice discovery and executes single or multi-device group host switches.
- * Reports exact root-cause failures (e.g., Android OS BLE HOGP 0x1812 block) without ever faking success.
+ *
+ * Key guarantees:
+ * - Works over BLE without requiring any USB receiver.
+ * - Never selects unrelated disconnected waiting devices when a connected Logitech device exists.
+ * - When multiple bonded entries share the same name (e.g., 2x MX Master 4) and per-MAC BT connection
+ *   was not confirmed by OS, automatically retries the alternate same-name MAC if GATT connect fails.
+ * - Records an anonymized 5-step trace (permission -> target -> BLE/USB -> HID++ -> verdict) on every tap.
  */
 class SwitchCoordinator(private val context: Context) {
     private val prefs = AppPreferences(context)
-    private val groupSwitcher = MultiDeviceGroupSwitcher()
 
     @Volatile
     private var cachedSnapshot: DeviceDiscoverySnapshot = DeviceDiscoverySnapshot()
@@ -80,119 +88,218 @@ class SwitchCoordinator(private val context: Context) {
     }
 
     /**
-     * Switches either the full selected Logitech group or the primary connected device to [targetHostIndex] (0, 1, 2).
+     * Executes a full traced host switch attempt to [targetHostIndex] (0, 1, 2).
      */
     fun switchToHostDetailed(
         targetHostIndex: Int,
         useGroup: Boolean = prefs.groupSwitchMode
     ): SwitchAttemptOutcome {
-        val snap = if (cachedSnapshot.allPeripherals.isEmpty()) refreshSnapshot() else cachedSnapshot
-        val connectedSwitchable = snap.connectedPeripherals.filter {
-            it.transportKind == TransportKind.USB_RECEIVER || it.transportKind == TransportKind.BLE
-        }
-        val allSwitchable = snap.allPeripherals.filter {
-            it.transportKind == TransportKind.USB_RECEIVER || it.transportKind == TransportKind.BLE
-        }
-
-        // Always prioritize currently CONNECTED Logitech targets over disconnected stale pairings!
-        val targetsList = if (useGroup) {
-            val selectedConnected = connectedSwitchable.filter { prefs.selectedGroupDeviceIds.contains(it.id) && it.isLogitech }
-            selectedConnected.ifEmpty {
-                connectedSwitchable.filter { it.isLogitech }
-            }.ifEmpty {
-                allSwitchable.filter { it.isLogitech }
-            }
-        } else {
-            val primary = prefs.primaryDeviceId
-            connectedSwitchable.filter { it.id == primary }
-                .ifEmpty { connectedSwitchable.filter { it.isLogitech }.take(1) }
-                .ifEmpty { allSwitchable.filter { it.isLogitech }.take(1) }
+        val traceLines = mutableListOf<String>()
+        fun recordStep(step: String, msg: String) {
+            val line = "[$step] $msg"
+            traceLines += line
+            DiagnosticLogBus.log("SWITCH", line)
         }
 
         val channelName = prefs.getChannelName(targetHostIndex)
-        if (targetsList.isEmpty()) {
-            val msg = "전환할 수 있는 로지텍 기기(Bluetooth 또는 USB-C Bolt)가 감지되지 않았습니다."
-            DiagnosticLogBus.log("SWITCH", msg)
-            DiagnosticLogBus.setLastSwitchSummary(msg)
-            return SwitchAttemptOutcome(
-                report = GroupSwitchReport(targetHostIndex, emptyList()),
-                feedback = SwitchExecutionFeedback(
-                    succeeded = false,
-                    blockedByAndroidOs = false,
-                    title = "${targetHostIndex + 1}번 ($channelName) 전환 불가",
-                    detail = msg
-                ),
-                detectedCapability = HidppControlCapability.UNKNOWN
-            )
-        }
+        recordStep("STEP 1 · 권한", "호스트 ${targetHostIndex + 1}번($channelName) 전환 요청 (모드=${if (useGroup) "동시 전환" else "단독"})")
 
-        DiagnosticLogBus.log(
-            "SWITCH",
-            "${targetHostIndex + 1}번($channelName) 전환 시작 (${if (useGroup) "동시 전환" else "단독"}, 대상 ${targetsList.joinToString { it.displayName }})"
+        // Always refresh live snapshot before switching so stale cache never picks the wrong target
+        val snap = refreshSnapshot()
+        val hasBtConnect = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+        recordStep("STEP 1 · 권한", "BLUETOOTH_CONNECT=${if (hasBtConnect) "허용" else "미허용"}, USB 수신기=${snap.connectedPeripherals.count { it.transportKind == TransportKind.USB_RECEIVER }}개")
+
+        val targetsList = selectTargets(
+            snapshot = snap,
+            primaryDeviceId = prefs.primaryDeviceId,
+            selectedGroupIds = prefs.selectedGroupDeviceIds,
+            useGroup = useGroup
         )
 
-        var blockedByOs = false
+        if (targetsList.isEmpty()) {
+            val reason = "현재 연결된 로지텍 전환 대상 기기가 없습니다(대기 중 기기는 오선택 방지를 위해 제외됨)."
+            val next = "마우스를 이 기기에 연결한 뒤 새로고침하거나, 마우스 바닥 Easy-Switch 물리 버튼으로 전환하세요."
+            recordStep("STEP 2 · 대상", reason)
+            recordStep("STEP 5 · 결과", "실패 (BLE 미시도) | 다음 조치: $next")
+            DiagnosticLogBus.setLastSwitchTrace(traceLines.joinToString("\n"))
+            val fb = SwitchExecutionFeedback(
+                succeeded = false,
+                blockedByAndroidOs = false,
+                title = "${targetHostIndex + 1}번 ($channelName) 전환 대상 없음",
+                detail = reason,
+                failureStage = "대상 선택",
+                nextAction = next,
+                bleAttempted = false
+            )
+            DiagnosticLogBus.setLastSwitchSummary(fb.title)
+            return SwitchAttemptOutcome(GroupSwitchReport(targetHostIndex, emptyList()), fb, HidppControlCapability.UNKNOWN)
+        }
+
+        recordStep(
+            "STEP 2 · 대상",
+            "선택된 대상 ${targetsList.size}대: " + targetsList.joinToString {
+                "${it.displayName}(${it.transportKind.shortBadge}, perMacBT=${it.btConfirmedConnected})"
+            }
+        )
+
+        var bleAttempted = false
+        var noHidppCharObserved = false
         var usedUsbSuccess = false
         var usedBleSuccess = false
-        val openResources = mutableListOf<Closeable>()
+        var lastFailureStage: String? = null
+        var lastFailureReason: String? = null
+        var lastNextAction: String? = null
 
-        val groupTargets = targetsList.map { entry ->
-            GroupDeviceTarget(
-                id = entry.id,
-                displayName = entry.displayName,
-                deviceIndex = if (entry.transportKind == TransportKind.USB_RECEIVER) {
-                    entry.usbSlotIndex
-                } else {
-                    HidppPacket.DIRECT_DEVICE_INDEX
-                },
-                sessionFactory = {
-                    when (entry.transportKind) {
-                        TransportKind.BLE -> {
-                            val addr = entry.bleAddress
-                                ?: return@GroupDeviceTarget Result.failure(IllegalStateException("BLE 주소 없음"))
-                            val res = BleHidppTransport.connectAndOpen(context, addr, dumpAllServices = false)
-                            if (res.exceptionOrNull() is BleHidppBlockedException) {
-                                blockedByOs = true
+        val results = mutableListOf<DeviceSwitchResult>()
+
+        for (entry in targetsList) {
+            val started = System.currentTimeMillis()
+            when (entry.transportKind) {
+                TransportKind.USB_RECEIVER -> {
+                    recordStep("STEP 3 · USB", "${entry.displayName} USB-C 수신기 슬롯 #${entry.usbSlotIndex} 연결 시도")
+                    val usbDev = UsbHidppTransport.listConnectedReceivers(context)
+                        .firstOrNull { it.deviceName == entry.usbDeviceName }
+                    if (usbDev == null) {
+                        val msg = "USB 수신기 연결이 끊어졌습니다."
+                        lastFailureStage = "USB 연결"
+                        lastFailureReason = msg
+                        lastNextAction = "USB-C 수신기를 다시 연결한 뒤 권한을 허용해 주세요."
+                        recordStep("STEP 3 · USB", "실패: $msg")
+                        results += DeviceSwitchResult(entry.id, entry.displayName, targetHostIndex, false, false, msg, System.currentTimeMillis() - started)
+                        continue
+                    }
+                    val openRes = UsbHidppTransport.open(context, usbDev)
+                    if (openRes.isFailure) {
+                        val msg = openRes.exceptionOrNull()?.message ?: "USB 열기 실패"
+                        lastFailureStage = "USB 연결"
+                        lastFailureReason = msg
+                        lastNextAction = "설정 → 고급 진단에서 USB-C 진단을 실행해 권한을 확인하세요."
+                        recordStep("STEP 3 · USB", "실패: $msg")
+                        results += DeviceSwitchResult(entry.id, entry.displayName, targetHostIndex, false, false, msg, System.currentTimeMillis() - started)
+                        continue
+                    }
+                    openRes.getOrThrow().use { tr ->
+                        val session = HidppSession(tr, deviceIndex = entry.usbSlotIndex)
+                        recordStep("STEP 4 · HID++", "${entry.displayName} CHANGE_HOST(0x1814) → ${targetHostIndex + 1}번 전송")
+                        when (val out = session.setCurrentHost(targetHostIndex)) {
+                            is HostSwitchOutcome.Switched -> {
+                                usedUsbSuccess = true
+                                recordStep("STEP 4 · HID++", "성공: ${out.detail}")
+                                results += DeviceSwitchResult(entry.id, entry.displayName, targetHostIndex, true, out.ackReceived, out.detail, System.currentTimeMillis() - started)
                             }
-                            res.map { tr ->
-                                openResources += tr
-                                HidppSession(tr, deviceIndex = HidppPacket.DIRECT_DEVICE_INDEX)
+                            is HostSwitchOutcome.Failed -> {
+                                lastFailureStage = "HID++ CHANGE_HOST(0x1814)"
+                                lastFailureReason = out.reason
+                                lastNextAction = "진단 결과를 복사해 확인하거나 마우스 바닥 Easy-Switch 물리 버튼으로 전환하세요."
+                                recordStep("STEP 4 · HID++", "실패: ${out.reason}")
+                                results += DeviceSwitchResult(entry.id, entry.displayName, targetHostIndex, false, false, out.reason, System.currentTimeMillis() - started)
                             }
-                        }
-                        TransportKind.USB_RECEIVER -> {
-                            val usbDev = UsbHidppTransport.listConnectedReceivers(context)
-                                .firstOrNull { it.deviceName == entry.usbDeviceName }
-                                ?: return@GroupDeviceTarget Result.failure(IllegalStateException("USB 수신기 연결 끊김"))
-                            UsbHidppTransport.open(context, usbDev).map { tr ->
-                                openResources += tr
-                                HidppSession(tr, deviceIndex = entry.usbSlotIndex)
-                            }
-                        }
-                        TransportKind.INPUT_LIVE -> {
-                            Result.failure(IllegalStateException("직접 제어 불가 입력 장치"))
                         }
                     }
                 }
-            )
-        }
 
-        val report = try {
-            groupSwitcher.switchGroup(groupTargets, targetHostIndex)
-        } finally {
-            openResources.forEach { runCatching { it.close() } }
-        }
+                TransportKind.BLE -> {
+                    bleAttempted = true
+                    if (!hasBtConnect) {
+                        val msg = "BLUETOOTH_CONNECT 권한이 허용되지 않아 BLE 연결을 시도할 수 없습니다."
+                        lastFailureStage = BleFailureStage.PERMISSION_DENIED.labelKo
+                        lastFailureReason = msg
+                        lastNextAction = "상단 '블루투스 권한' 배너를 눌러 권한을 허용해 주세요."
+                        recordStep("STEP 3 · BLE", "중단: $msg")
+                        results += DeviceSwitchResult(entry.id, entry.displayName, targetHostIndex, false, false, msg, System.currentTimeMillis() - started)
+                        continue
+                    }
 
-        report.results.forEach { r ->
-            val src = targetsList.firstOrNull { it.id == r.deviceId }
-            if (r.success) {
-                if (src?.transportKind == TransportKind.USB_RECEIVER) usedUsbSuccess = true
-                if (src?.transportKind == TransportKind.BLE) usedBleSuccess = true
-            } else if (r.message.contains("HOGP") || r.message.contains("안드로이드 OS")) {
-                blockedByOs = true
+                    // Build ordered BLE MAC candidates: primary first, plus same-name fallback ONLY if per-MAC BT state was unconfirmed
+                    val bleCandidates = selectSameNameBleFallbackCandidates(snap, entry)
+                    recordStep("STEP 3 · BLE", "${entry.displayName} BLE 시도 (후보 ${bleCandidates.size}개, USB 없이 직접 시도)")
+
+                    var attemptResult: DeviceSwitchResult? = null
+
+                    for ((idx, candidate) in bleCandidates.withIndex()) {
+                        val addr = candidate.bleAddress ?: continue
+                        val candTag = "후보 ${idx + 1}/${bleCandidates.size}"
+                        recordStep("STEP 3 · BLE", "${candidate.displayName} [$candTag] GATT 연결 및 서비스 탐색 시작")
+
+                        val openRes = BleHidppTransport.connectAndOpen(context, addr, dumpAllServices = false)
+                        if (openRes.isFailure) {
+                            val err = openRes.exceptionOrNull()
+                            val bleErr = err as? BleOpenException
+                            val stage = bleErr?.stage ?: BleFailureStage.GATT_CONNECT_FAILED
+                            val reason = err?.message ?: "BLE 연결 실패"
+                            recordStep("STEP 3 · BLE", "[$candTag] 실패(${stage.labelKo}): $reason")
+
+                            if (stage == BleFailureStage.GATT_CONNECT_FAILED && idx + 1 < bleCandidates.size) {
+                                recordStep("STEP 3 · BLE", "동명 기기의 다른 페어링 후보로 자동 재시도합니다.")
+                                continue
+                            }
+
+                            lastFailureStage = stage.labelKo
+                            lastFailureReason = reason
+                            if (stage == BleFailureStage.NO_HIDPP_CHARACTERISTIC) {
+                                noHidppCharObserved = true
+                                lastNextAction = "현재 BLE GATT에서 HID++ 특성이 노출되지 않았습니다. " +
+                                    "지금은 마우스 바닥 Easy-Switch 물리 버튼으로 전환하시고, 진단 결과를 복사해 공유해 주세요."
+                            } else {
+                                lastNextAction = "마우스를 깨운 뒤 다시 시도하거나, 설정 → 고급 진단에서 'BLE GATT 진단'을 실행해 주세요."
+                            }
+                            attemptResult = DeviceSwitchResult(candidate.id, candidate.displayName, targetHostIndex, false, false, reason, System.currentTimeMillis() - started)
+                            break
+                        }
+
+                        openRes.getOrThrow().use { tr ->
+                            val session = HidppSession(tr, deviceIndex = HidppPacket.DIRECT_DEVICE_INDEX)
+                            val pingRes = tr.probeHidppFraming(session)
+                            if (pingRes.isFailure) {
+                                val reason = "HID++ Root Ping 응답 없음 (19B/20B 모두 시도): ${pingRes.exceptionOrNull()?.message}"
+                                lastFailureStage = "HID++ Ping 응답"
+                                lastFailureReason = reason
+                                lastNextAction = "GATT 특성은 열렸으나 HID++ 응답이 없습니다. 진단 결과를 복사해 공유해 주세요."
+                                recordStep("STEP 4 · HID++", "[$candTag] 실패: $reason")
+                                attemptResult = DeviceSwitchResult(candidate.id, candidate.displayName, targetHostIndex, false, false, reason, System.currentTimeMillis() - started)
+                            } else {
+                                val ver = pingRes.getOrThrow()
+                                recordStep("STEP 4 · HID++", "[$candTag] Ping 성공 (HID++ v${ver.major}.${ver.minor}, ${if (tr.stripReportId) "19B" else "20B"}) → CHANGE_HOST(0x1814) 전송")
+                                when (val out = session.setCurrentHost(targetHostIndex)) {
+                                    is HostSwitchOutcome.Switched -> {
+                                        usedBleSuccess = true
+                                        recordStep("STEP 4 · HID++", "[$candTag] 전환 명령 전송 성공: ${out.detail}")
+                                        attemptResult = DeviceSwitchResult(candidate.id, candidate.displayName, targetHostIndex, true, out.ackReceived, out.detail, System.currentTimeMillis() - started)
+                                    }
+                                    is HostSwitchOutcome.Failed -> {
+                                        lastFailureStage = "HID++ CHANGE_HOST(0x1814)"
+                                        lastFailureReason = out.reason
+                                        lastNextAction = "기기가 CHANGE_HOST 명령을 거부했거나 응답이 없습니다. 진단 결과를 복사해 공유해 주세요."
+                                        recordStep("STEP 4 · HID++", "[$candTag] 실패: ${out.reason}")
+                                        attemptResult = DeviceSwitchResult(candidate.id, candidate.displayName, targetHostIndex, false, false, out.reason, System.currentTimeMillis() - started)
+                                    }
+                                }
+                            }
+                        }
+                        break
+                    }
+
+                    if (attemptResult != null) {
+                        results += attemptResult
+                    }
+                }
+
+                TransportKind.INPUT_LIVE -> {
+                    val msg = "실시간 입력 장치로만 감지되어 Bluetooth/USB 제어 주소가 없습니다."
+                    lastFailureStage = "대상 선택"
+                    lastFailureReason = msg
+                    lastNextAction = "블루투스 권한을 확인하고 기기를 새로고침해 주세요."
+                    recordStep("STEP 2 · 대상", msg)
+                    results += DeviceSwitchResult(entry.id, entry.displayName, targetHostIndex, false, false, msg, System.currentTimeMillis() - started)
+                }
             }
         }
 
-        // Only update confirmedHostIndex when HID++ switch genuinely succeeded (never fake success!)
+        val report = GroupSwitchReport(targetHostIndex, results)
         if (report.successCount > 0) {
             prefs.confirmedHostIndex = targetHostIndex
         }
@@ -200,46 +307,45 @@ class SwitchCoordinator(private val context: Context) {
         val capability = when {
             usedUsbSuccess -> HidppControlCapability.AVAILABLE_USB
             usedBleSuccess -> HidppControlCapability.AVAILABLE_BLE
-            blockedByOs -> HidppControlCapability.BLOCKED_BY_ANDROID_BLE
+            noHidppCharObserved -> HidppControlCapability.BLOCKED_BY_ANDROID_BLE
             else -> detectFastCapability(snap)
         }
 
-        val firstFailureMsg = report.results.firstOrNull { !it.success }?.message
-        val feedback = when {
-            report.successCount > 0 -> SwitchExecutionFeedback(
+        val feedback = if (report.successCount > 0) {
+            SwitchExecutionFeedback(
                 succeeded = true,
                 blockedByAndroidOs = false,
                 title = "${report.targetHostDisplayNumber}번 ($channelName) 전환 명령 전송 완료",
-                detail = report.results.joinToString("\n") { r ->
+                detail = results.joinToString("\n") { r ->
                     "${if (r.success) "성공" else "실패"} · ${r.displayName}: ${r.message}"
-                }
+                },
+                failureStage = null,
+                nextAction = null,
+                bleAttempted = bleAttempted
             )
-            blockedByOs -> SwitchExecutionFeedback(
+        } else {
+            val stage = lastFailureStage ?: "BLE/HID++ 통신"
+            val reason = lastFailureReason ?: results.firstOrNull { !it.success }?.message ?: "원인 미확인"
+            val next = lastNextAction ?: "진단 결과를 복사해 확인하고, 현재는 마우스 바닥 Easy-Switch 물리 버튼으로 전환해 주세요."
+            SwitchExecutionFeedback(
                 succeeded = false,
-                blockedByAndroidOs = true,
-                title = "Bluetooth 직결 전환 불가 (안드로이드 OS 차단)",
-                detail = "안드로이드 OS가 서드파티 앱의 Bluetooth HID++(HOGP 0x1812) 접근을 차단했습니다. " +
-                    "지금은 마우스 바닥의 Easy-Switch 물리 버튼으로 전환하거나, USB-C Logi Bolt 수신기를 연결해 주세요."
-            )
-            else -> SwitchExecutionFeedback(
-                succeeded = false,
-                blockedByAndroidOs = false,
-                title = "${report.targetHostDisplayNumber}번 ($channelName) 전환 실패",
-                detail = firstFailureMsg ?: "기기에서 HID++ 응답을 받지 못했습니다. 설정 → 고급 진단에서 BLE GATT 진단을 실행해 원인을 확인하세요."
+                blockedByAndroidOs = noHidppCharObserved,
+                title = "${report.targetHostDisplayNumber}번 ($channelName) 전환 실패 · $stage",
+                detail = reason,
+                failureStage = stage,
+                nextAction = next,
+                bleAttempted = bleAttempted
             )
         }
 
-        val detailLog = buildString {
-            append("호스트 ${report.targetHostDisplayNumber}번($channelName) 전환 결과: ")
-            append("성공 ${report.successCount} / 실패 ${report.failureCount}\n")
-            report.results.forEach { r ->
-                val mark = if (r.success) "OK" else "FAIL"
-                append("[$mark] ${r.displayName} (${r.elapsedMs}ms): ${r.message}\n")
-            }
-        }.trim()
-
-        DiagnosticLogBus.log("SWITCH", detailLog)
+        recordStep(
+            "STEP 5 · 결과",
+            "BLE 시도=${if (bleAttempted) "예" else "아니오"}, 성공=${report.successCount}/실패=${report.failureCount}, " +
+                "단계=${feedback.failureStage ?: "완료"}, 조치=${feedback.nextAction ?: "없음"}"
+        )
+        DiagnosticLogBus.setLastSwitchTrace(traceLines.joinToString("\n"))
         DiagnosticLogBus.setLastSwitchSummary(feedback.title)
+
         return SwitchAttemptOutcome(report, feedback, capability)
     }
 
@@ -251,5 +357,62 @@ class SwitchCoordinator(private val context: Context) {
         val current = prefs.confirmedHostIndex ?: prefs.localDeviceChannelIndex ?: 0
         val next = (current + 1) % 3
         return switchToHost(next, useGroup)
+    }
+
+    companion object {
+        /**
+         * Pure target selector (unit-testable):
+         * - Only picks currently CONNECTED Logitech devices (BLE or USB) so disconnected waiting devices
+         *   (e.g., Pebble, MX Master 3S, waiting MX Master 4) are never mistakenly targeted.
+         * - Works over BLE even when zero USB receivers are connected.
+         */
+        internal fun selectTargets(
+            snapshot: DeviceDiscoverySnapshot,
+            primaryDeviceId: String?,
+            selectedGroupIds: Set<String>,
+            useGroup: Boolean
+        ): List<LogiDeviceEntry> {
+            val connectedSwitchable = snapshot.connectedPeripherals.filter {
+                (it.transportKind == TransportKind.USB_RECEIVER || it.transportKind == TransportKind.BLE) &&
+                    it.isLogitech
+            }
+            if (connectedSwitchable.isEmpty()) return emptyList()
+
+            return if (useGroup) {
+                val chosen = connectedSwitchable.filter { selectedGroupIds.contains(it.id) }
+                chosen.ifEmpty { connectedSwitchable }
+            } else {
+                connectedSwitchable.filter { it.id == primaryDeviceId }
+                    .ifEmpty { connectedSwitchable.take(1) }
+            }
+        }
+
+        /**
+         * Pure BLE fallback candidate builder (unit-testable):
+         * - If the primary entry's per-MAC BT connection was confirmed by OS (`btConfirmedConnected == true`),
+         *   returns ONLY that exact entry.
+         * - If connection was inferred via InputManager name match (`btConfirmedConnected == false`),
+         *   includes other bonded BLE entries with the EXACT same normalized name as GATT-connect fallbacks,
+         *   while strictly excluding different-named waiting devices (e.g., MX Master 3S / Pebble).
+         */
+        internal fun selectSameNameBleFallbackCandidates(
+            snapshot: DeviceDiscoverySnapshot,
+            primary: LogiDeviceEntry
+        ): List<LogiDeviceEntry> {
+            if (primary.transportKind != TransportKind.BLE) return listOf(primary)
+            if (primary.btConfirmedConnected) return listOf(primary)
+
+            val normPrimary = normalize(primary.displayName)
+            val sameNameAlts = snapshot.disconnectedPeripherals.filter { other ->
+                other.transportKind == TransportKind.BLE &&
+                    other.id != primary.id &&
+                    !other.bleAddress.isNullOrBlank() &&
+                    normalize(other.displayName) == normPrimary
+            }
+            return listOf(primary) + sameNameAlts
+        }
+
+        private fun normalize(name: String): String =
+            name.lowercase().replace(Regex("[^a-z0-9가-힣]"), "")
     }
 }

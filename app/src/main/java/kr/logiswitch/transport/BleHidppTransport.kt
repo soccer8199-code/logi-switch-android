@@ -83,12 +83,45 @@ object BleUuidCatalog {
 class BleHidppTransport private constructor(
     private val gatt: BluetoothGatt,
     private val txChar: BluetoothGattCharacteristic,
-    private val stripReportId: Boolean,
+    @Volatile var stripReportId: Boolean,
+    val isVendorService: Boolean,
+    val exposedServiceUuids: List<String>,
     private val callback: InternalGattCallback,
     override val transportName: String
 ) : HidppTransport, Closeable {
 
     override val preferredReportType: ReportType = ReportType.LONG
+
+    /**
+     * Probes HID++ Root Ping using the initial framing (19B without Report ID for BLE)
+     * and automatically retries once with the alternate framing (20B with Report ID) on timeout.
+     */
+    fun probeHidppFraming(session: HidppSession): Result<kr.logiswitch.engine.ProtocolVersionInfo> {
+        val firstLabel = if (stripReportId) "19B(ReportID 제외)" else "20B(ReportID 포함)"
+        DiagnosticLogBus.log("BLE-HID++", "$transportName Ping 시도 #1 [$firstLabel]")
+        val first = session.ping(timeoutMs = 1200L)
+        if (first.isSuccess) {
+            val v = first.getOrThrow()
+            DiagnosticLogBus.log("BLE-HID++", "$transportName Ping 성공 [$firstLabel]: HID++ v${v.major}.${v.minor}")
+            return first
+        }
+
+        // Flip framing once and retry (handles both 19B and 20B Logitech BLE firmwares)
+        stripReportId = !stripReportId
+        val secondLabel = if (stripReportId) "19B(ReportID 제외)" else "20B(ReportID 포함)"
+        DiagnosticLogBus.log(
+            "BLE-HID++",
+            "$transportName Ping #1 실패(${first.exceptionOrNull()?.message}) → 포맷 전환 재시도 #2 [$secondLabel]"
+        )
+        val second = session.ping(timeoutMs = 1200L)
+        if (second.isSuccess) {
+            val v = second.getOrThrow()
+            DiagnosticLogBus.log("BLE-HID++", "$transportName Ping 성공 [$secondLabel]: HID++ v${v.major}.${v.minor}")
+            return second
+        }
+        DiagnosticLogBus.log("BLE-HID++", "$transportName Ping #2 실패: ${second.exceptionOrNull()?.message}")
+        return second
+    }
 
     override fun send(packet: HidppPacket): Result<Unit> {
         val bytes = if (stripReportId) packet.toBytesWithoutReportId() else packet.toBytes()
@@ -372,39 +405,49 @@ class BleHidppTransport private constructor(
             context: Context,
             address: String,
             dumpAllServices: Boolean = true,
-            timeoutMs: Long = 8000L
+            timeoutMs: Long = 7000L
         ): Result<BleHidppTransport> {
             val manager = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
-                ?: return Result.failure(IllegalStateException("BluetoothManager를 사용할 수 없습니다."))
+                ?: return Result.failure(BleOpenException(BleFailureStage.BLUETOOTH_OFF, "BluetoothManager를 사용할 수 없습니다."))
             val adapter = manager.adapter
-                ?: return Result.failure(IllegalStateException("BluetoothAdapter가 없습니다."))
+                ?: return Result.failure(BleOpenException(BleFailureStage.BLUETOOTH_OFF, "BluetoothAdapter가 없습니다."))
             if (!adapter.isEnabled) {
-                return Result.failure(IllegalStateException("블루투스가 꺼져 있습니다."))
+                return Result.failure(BleOpenException(BleFailureStage.BLUETOOTH_OFF, "블루투스가 꺼져 있습니다."))
             }
 
             val device = try {
                 adapter.getRemoteDevice(address)
             } catch (e: IllegalArgumentException) {
-                return Result.failure(e)
+                return Result.failure(BleOpenException(BleFailureStage.GATT_CONNECT_FAILED, "잘못된 블루투스 기기 주소입니다."))
             }
 
-            val label = "${device.name ?: address} ($address)"
+            // Never log raw MAC addresses
+            val label = try {
+                device.name?.trim()?.takeIf { it.isNotEmpty() } ?: "BLE 기기"
+            } catch (_: SecurityException) {
+                "BLE 기기"
+            }
             val cb = InternalGattCallback(label)
             DiagnosticLogBus.log("BLE", "=== $label GATT 연결 시작 ===")
 
             val gatt = try {
                 device.connectGatt(context.applicationContext, false, cb, BluetoothDevice.TRANSPORT_LE)
             } catch (e: SecurityException) {
-                return Result.failure(IllegalStateException("BLUETOOTH_CONNECT 권한이 필요합니다: ${e.message}"))
-            } ?: return Result.failure(IllegalStateException("connectGatt()가 null을 반환했습니다."))
+                return Result.failure(
+                    BleOpenException(BleFailureStage.PERMISSION_DENIED, "BLUETOOTH_CONNECT 권한이 필요합니다.")
+                )
+            } ?: return Result.failure(
+                BleOpenException(BleFailureStage.GATT_CONNECT_FAILED, "connectGatt()가 null을 반환했습니다.")
+            )
 
             if (!cb.connectedLatch.await(timeoutMs, TimeUnit.MILLISECONDS) ||
                 cb.lastConnectStatus.get() != BluetoothGatt.GATT_SUCCESS
             ) {
                 val st = cb.lastConnectStatus.get()
+                val detail = if (st == -1) "연결 타임아웃 (${timeoutMs}ms)" else BleUuidCatalog.describeGattStatus(st)
                 gatt.close()
                 return Result.failure(
-                    IllegalStateException("BLE 연결 실패: ${BleUuidCatalog.describeGattStatus(st)}")
+                    BleOpenException(BleFailureStage.GATT_CONNECT_FAILED, "BLE GATT 연결 실패: $detail")
                 )
             }
 
@@ -412,9 +455,10 @@ class BleHidppTransport private constructor(
                 cb.lastServicesStatus.get() != BluetoothGatt.GATT_SUCCESS
             ) {
                 val st = cb.lastServicesStatus.get()
+                val detail = if (st == -1) "서비스 탐색 타임아웃 (${timeoutMs}ms)" else BleUuidCatalog.describeGattStatus(st)
                 gatt.close()
                 return Result.failure(
-                    IllegalStateException("GATT 서비스 탐색 실패: ${BleUuidCatalog.describeGattStatus(st)}")
+                    BleOpenException(BleFailureStage.GATT_SERVICES_FAILED, "GATT 서비스 탐색 실패: $detail")
                 )
             }
 
@@ -422,6 +466,19 @@ class BleHidppTransport private constructor(
             var hogpHidppTxChar: BluetoothGattCharacteristic? = null
             var hogpHidppRxChar: BluetoothGattCharacteristic? = null
             var hasHogpService = false
+
+            val exposedShortUuids = gatt.services.map { svc ->
+                val raw = svc.uuid.toString()
+                if (raw.endsWith("-0000-1000-8000-00805f9b34fb", ignoreCase = true)) {
+                    "0x${raw.substring(4, 8).uppercase()}"
+                } else {
+                    raw.substring(0, 8).uppercase()
+                }
+            }
+            DiagnosticLogBus.log(
+                "BLE",
+                "$label 노출 GATT 서비스(${exposedShortUuids.size}개): ${exposedShortUuids.joinToString(", ").ifEmpty { "없음" }}"
+            )
 
             for (svc in gatt.services) {
                 if (svc.uuid == BleUuidCatalog.SERVICE_HID) hasHogpService = true
@@ -435,7 +492,6 @@ class BleHidppTransport private constructor(
                     val propsStr = BleUuidCatalog.describeProperties(ch.properties)
                     var refSummary = ""
                     val refDesc = ch.getDescriptor(BleUuidCatalog.DESC_REPORT_REF)
-                    // Always inspect ReportRef on HOGP HID Report characteristics so Report ID 0x11/0x10 is matched accurately
                     val shouldReadRef = refDesc != null && (
                         dumpAllServices ||
                             (svc.uuid == BleUuidCatalog.SERVICE_HID && ch.uuid == BleUuidCatalog.CHAR_HID_REPORT)
@@ -486,20 +542,22 @@ class BleHidppTransport private constructor(
 
             val chosen = vendorHidppChar ?: hogpHidppTxChar
             if (chosen == null) {
-                val exposedCount = gatt.services.size
-                val diagnosis = buildString {
-                    if (!hasHogpService) {
-                        append("안드로이드 OS가 Bluetooth 직결에서 HID++(HOGP 0x1812) 접근을 차단했고(노출 서비스 ${exposedCount}개), ")
-                        append("Logitech Vendor HID++(00010000-...) 서비스도 노출되지 않았습니다. ")
-                        append("비루팅 Bluetooth 직결 전환은 불가합니다. USB-C Logi Bolt 수신기를 연결하거나 마우스 바닥 Easy-Switch 물리 버튼으로 전환해 주세요.")
-                    } else {
-                        append("HOGP(0x1812)는 감지되었으나 쓰기 가능한 HID++ Report(0x2A4D) 특성이 OS에서 차단되었습니다. ")
-                        append("USB-C Logi Bolt 수신기 연결 또는 물리 Easy-Switch 버튼 전환이 필요합니다.")
-                    }
+                val svcListStr = exposedShortUuids.joinToString(", ").ifEmpty { "없음" }
+                val diagnosis = if (!hasHogpService) {
+                    "BLE GATT 연결 및 서비스 탐색은 완료되었으나(노출 서비스: $svcListStr), " +
+                        "HID over GATT(0x1812) 및 Logitech Vendor HID++(00010000) 특성이 앱에 노출되지 않았습니다."
+                } else {
+                    "HOGP(0x1812) 서비스는 탐색되었으나 쓰기 가능한 HID++ Report(0x2A4D) 특성을 찾지 못했습니다(노출 서비스: $svcListStr)."
                 }
                 DiagnosticLogBus.log("BLE-DIAG", diagnosis)
                 gatt.close()
-                return Result.failure(BleHidppBlockedException(diagnosis))
+                return Result.failure(
+                    BleOpenException(
+                        stage = BleFailureStage.NO_HIDPP_CHARACTERISTIC,
+                        reason = diagnosis,
+                        exposedServices = exposedShortUuids
+                    )
+                )
             }
 
             val isVendor = (chosen == vendorHidppChar)
@@ -508,7 +566,8 @@ class BleHidppTransport private constructor(
                 "BLE-DIAG",
                 "선택된 HID++ 특성: tx=${chosen.uuid}, rx=${notifyChar.uuid} (${if (isVendor) "Logitech Vendor HID++" else "HOGP Report 0x2A4D"})"
             )
-            cb.enableNotificationsBlocking(gatt, notifyChar, 1000L)
+            val notifyOk = cb.enableNotificationsBlocking(gatt, notifyChar, 1000L)
+            DiagnosticLogBus.log("BLE-DIAG", "알림(CCCD) 구독 결과: $notifyOk")
             if (notifyChar != chosen) {
                 cb.enableNotificationsBlocking(gatt, chosen, 600L)
             }
@@ -517,7 +576,9 @@ class BleHidppTransport private constructor(
                 BleHidppTransport(
                     gatt = gatt,
                     txChar = chosen,
-                    stripReportId = !isVendor,
+                    stripReportId = true, // Logitech BLE++ (00010001) & HOGP normally omit ReportID (19B); probeHidppFraming auto-retries 20B
+                    isVendorService = isVendor,
+                    exposedServiceUuids = exposedShortUuids,
                     callback = cb,
                     transportName = "BLE($label)"
                 )
@@ -539,10 +600,10 @@ class BleHidppTransport private constructor(
                 val session = HidppSession(transport, deviceIndex = HidppPacket.DIRECT_DEVICE_INDEX)
                 val sb = StringBuilder()
 
-                val ping = session.ping()
+                val ping = transport.probeHidppFraming(session)
                 if (ping.isSuccess) {
                     val v = ping.getOrThrow()
-                    val line = "HID++ Ping 성공: 프로토콜 v${v.major}.${v.minor}"
+                    val line = "HID++ Ping 성공: 프로토콜 v${v.major}.${v.minor} (${if (transport.stripReportId) "19B" else "20B"})"
                     DiagnosticLogBus.log("BLE-DIAG", line)
                     sb.appendLine(line)
                 } else {
@@ -585,8 +646,16 @@ class BleHidppTransport private constructor(
     }
 }
 
-/**
- * Thrown when Android OS hides HOGP (0x1812) and the device exposes no Logitech Vendor HID++ service,
- * making non-rooted direct BLE HID++ host switching impossible on this device/OS.
- */
-class BleHidppBlockedException(message: String) : IllegalStateException(message)
+enum class BleFailureStage(val labelKo: String) {
+    PERMISSION_DENIED("블루투스 권한 확인"),
+    BLUETOOTH_OFF("블루투스 상태 확인"),
+    GATT_CONNECT_FAILED("BLE GATT 연결"),
+    GATT_SERVICES_FAILED("GATT 서비스 탐색"),
+    NO_HIDPP_CHARACTERISTIC("HID++ 특성 탐색")
+}
+
+class BleOpenException(
+    val stage: BleFailureStage,
+    reason: String,
+    val exposedServices: List<String> = emptyList()
+) : IllegalStateException(reason)

@@ -88,6 +88,7 @@ fun DevicesScreen(
     onSwitchHost: (Int) -> Unit,
     onOpenChannelEditor: () -> Unit,
     onOpenDiagnostics: () -> Unit,
+    onCopyDiagnostics: () -> Unit,
     onToggleFollowKeyboard: (Boolean) -> Unit,
     onPickFollowKeyboard: () -> Unit,
     onSelectFollowTargetHost: (Int) -> Unit,
@@ -221,7 +222,8 @@ fun DevicesScreen(
                 hidppCapability = hidppCapability,
                 onSwitchHost = onSwitchHost,
                 onOpenChannelEditor = onOpenChannelEditor,
-                onOpenDiagnostics = onOpenDiagnostics
+                onOpenDiagnostics = onOpenDiagnostics,
+                onCopyDiagnostics = onCopyDiagnostics
             )
         }
 
@@ -412,7 +414,8 @@ private fun MxMasterHeroCard(
     hidppCapability: HidppControlCapability,
     onSwitchHost: (Int) -> Unit,
     onOpenChannelEditor: () -> Unit,
-    onOpenDiagnostics: () -> Unit
+    onOpenDiagnostics: () -> Unit,
+    onCopyDiagnostics: () -> Unit
 ) {
     val deviceTitle = heroDevice?.displayName ?: "MX Master 4"
     val localConnText = when {
@@ -650,16 +653,34 @@ private fun MxMasterHeroCard(
                     fontSize = 12.sp,
                     lineHeight = 17.sp
                 )
-                if (!lastSwitchFeedback.succeeded) {
+                if (!lastSwitchFeedback.nextAction.isNullOrBlank()) {
                     Text(
-                        text = "진단 로그 보기 · BLE GATT 진단 →",
-                        color = LogiColors.Cyan,
+                        text = "다음 조치: ${lastSwitchFeedback.nextAction}",
+                        color = LogiColors.TextPrimary,
                         fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier
-                            .padding(top = 2.dp)
-                            .clickable(onClick = onOpenDiagnostics)
+                        lineHeight = 17.sp
                     )
+                }
+                if (!lastSwitchFeedback.succeeded) {
+                    Row(
+                        modifier = Modifier.padding(top = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(14.dp)
+                    ) {
+                        Text(
+                            text = "진단 결과 복사",
+                            color = LogiColors.Cyan,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.clickable(onClick = onCopyDiagnostics)
+                        )
+                        Text(
+                            text = "상세 진단 열기 →",
+                            color = LogiColors.TextSecondary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.clickable(onClick = onOpenDiagnostics)
+                        )
+                    }
                 }
             }
         }
@@ -799,9 +820,9 @@ private fun KeyboardSyncCard(
                 )
                 Text(
                     text = when {
-                        bleBlocked -> "비활성: BLE 직결 전환이 OS에서 차단됨 (USB-C Bolt 필요)"
+                        bleBlocked -> "비활성: BLE GATT에서 HID++ 특성이 노출되지 않아 자동 전환 불가"
                         followKeyboardEnabled -> "감시 중: $followKeyboardName · 이 기기에서 끊길 때 지정 채널로 전환"
-                        else -> "트리거: 키보드가 이 기기에서 끊길 때 → 지정한 다른 채널로 전환 (단방향)"
+                        else -> "트리거: 키보드가 이 기기에서 끊길 때 → 지정한 다른 채널로 전환 시도 (단방향)"
                     },
                     color = if (bleBlocked) LogiColors.Amber else LogiColors.TextSecondary,
                     fontSize = 12.sp,

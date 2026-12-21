@@ -27,7 +27,10 @@ data class SwitchExecutionFeedback(
     val succeeded: Boolean,
     val blockedByAndroidOs: Boolean = false,
     val title: String,
-    val detail: String
+    val detail: String,
+    val failureStage: String? = null,
+    val nextAction: String? = null,
+    val bleAttempted: Boolean = false
 )
 
 data class LogiDeviceEntry(
@@ -46,6 +49,7 @@ data class LogiDeviceEntry(
     val currentHostIndex: Int? = null,
     val hostCount: Int? = null,
     val connected: Boolean = false,
+    val btConfirmedConnected: Boolean = false,
     val selectedForGroup: Boolean = true
 )
 

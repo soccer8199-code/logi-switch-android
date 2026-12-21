@@ -182,10 +182,12 @@ class UsbHidppTransport private constructor(
         /**
          * Scans paired slots 0x01..0x06 on all permitted Logitech USB receivers and returns discovered devices.
          */
-        fun scanPairedSlots(context: Context): List<LogiDeviceEntry> {
+        fun scanPairedSlots(context: Context, logWhenEmpty: Boolean = false): List<LogiDeviceEntry> {
             val receivers = listConnectedReceivers(context)
             if (receivers.isEmpty()) {
-                DiagnosticLogBus.log("USB", "연결된 Logitech USB 수신기(VID 0x046D)가 없습니다.")
+                if (logWhenEmpty) {
+                    DiagnosticLogBus.log("USB", "연결된 Logitech USB 수신기(VID 0x046D)가 없습니다.")
+                }
                 return emptyList()
             }
 

@@ -177,7 +177,7 @@ object DeviceDiscoveryManager {
             LogiDeviceEntry(
                 id = "ble:${bt.address}",
                 displayName = bt.name,
-                subtitle = "$statusText · ${bt.address}",
+                subtitle = statusText,
                 transportKind = TransportKind.BLE,
                 deviceRole = role,
                 isLogitech = isLogitech,
@@ -185,7 +185,8 @@ object DeviceDiscoveryManager {
                 isCoverOrTouchpad = isCover,
                 macSuffix = macSuffix,
                 bleAddress = bt.address,
-                connected = isConnected
+                connected = isConnected,
+                btConfirmedConnected = bt.perMacBtConnected
             )
         }
 

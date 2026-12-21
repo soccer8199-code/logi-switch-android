@@ -131,6 +131,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
     private var showChannelEditorDialog by mutableStateOf(false)
     private var showFollowKeyboardDialog by mutableStateOf(false)
     private var showBleDiagDialog by mutableStateOf(false)
+    private var bleDiagRunning by mutableStateOf(false)
 
     private val btPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -191,6 +192,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        DiagnosticLogBus.init(this)
         prefs = AppPreferences(this)
         coordinator = SwitchCoordinator(this)
         inputManager = getSystemService(Context.INPUT_SERVICE) as InputManager
@@ -336,6 +338,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                     onSwitchHost = { idx -> triggerHostSwitch(idx) },
                     onOpenChannelEditor = { showChannelEditorDialog = true },
                     onOpenDiagnostics = { selectedTab = 2 },
+                    onCopyDiagnostics = { copyDiagnosticsToClipboard() },
                     onToggleFollowKeyboard = { enabled ->
                         if (enabled && followTargetHostIndex == null) {
                             Toast.makeText(this, "먼저 키보드가 끊길 때 이동할 대상 채널(1·2·3)을 선택하세요", Toast.LENGTH_SHORT).show()
@@ -388,6 +391,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                     otherPairedBluetooth = snapshot.otherPairedBluetooth,
                     diagnosticLogs = logs,
                     inputEvents = inputEvents,
+                    bleDiagRunning = bleDiagRunning,
                     onCheckUpdate = { checkForUpdates(silent = false) },
                     onInstallUpdate = { release -> downloadAndInstallUpdate(release) },
                     onSaveChannelNames = { c1, c2, c3 ->
@@ -444,9 +448,14 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                 onSelect = { chosen ->
                     showBleDiagDialog = false
                     val addr = chosen.bleAddress ?: return@BluetoothDevicePickerDialog
-                    Toast.makeText(this, "${chosen.displayName} 진단 시작...", Toast.LENGTH_SHORT).show()
-                    lifecycleScope.launch(Dispatchers.IO) {
-                        BleHidppTransport.runFullDiagnostic(this@MainActivity, addr)
+                    bleDiagRunning = true
+                    Toast.makeText(this, "${chosen.displayName} BLE 진단 시작...", Toast.LENGTH_SHORT).show()
+                    lifecycleScope.launch {
+                        withContext(Dispatchers.IO) {
+                            BleHidppTransport.runFullDiagnostic(this@MainActivity, addr)
+                        }
+                        bleDiagRunning = false
+                        Toast.makeText(this@MainActivity, "BLE 진단 완료 — 진단 결과 복사가 가능합니다", Toast.LENGTH_SHORT).show()
                     }
                 },
                 onDismiss = { showBleDiagDialog = false }
@@ -805,19 +814,25 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                         UsbHidppTransport.requestPermission(this@MainActivity, dev)
                     }
                 }
-                UsbHidppTransport.scanPairedSlots(this@MainActivity)
+                UsbHidppTransport.scanPairedSlots(this@MainActivity, logWhenEmpty = true)
             }
             withContext(Dispatchers.Main) { refreshDevicesAsync() }
         }
     }
 
     private fun copyDiagnosticsToClipboard() {
-        val report = buildString {
+        val rawReport = buildString {
             appendLine("=== LogiSwitch v${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE}) ===")
             appendLine("HID++ 제어 상태: $hidppCapability")
             appendLine("연결된 외부 기기: ${snapshot.connectedPeripherals.joinToString { "${it.displayName}(${it.transportKind.shortBadge})" }.ifEmpty { "없음" }}")
             appendLine("커버/내장 입력장치: ${snapshot.coverAndTouchpadDevices.joinToString { it.displayName }.ifEmpty { "없음" }}")
             appendLine("대기 중 기기: ${snapshot.disconnectedPeripherals.joinToString { it.displayName }.ifEmpty { "없음" }}")
+            val trace = DiagnosticLogBus.lastSwitchTrace.value
+            if (!trace.isNullOrBlank()) {
+                appendLine()
+                appendLine("--- 최근 전환 시도 추적 ---")
+                appendLine(trace)
+            }
             appendLine()
             appendLine("--- 실시간 입력 모니터 ---")
             val inputs = DiagnosticLogBus.inputEvents.value
@@ -832,8 +847,9 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
             appendLine("--- 진단 로그 ---")
             appendLine(DiagnosticLogBus.fullLogText().ifBlank { "(기록 없음)" })
         }
+        val redacted = DiagnosticLogBus.redactIdentifiers(rawReport)
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        cm.setPrimaryClip(ClipData.newPlainText("LogiSwitch Diagnostics", report))
+        cm.setPrimaryClip(ClipData.newPlainText("LogiSwitch Diagnostics", redacted))
         Toast.makeText(this, "진단 결과가 클립보드에 복사되었습니다", Toast.LENGTH_SHORT).show()
     }
 

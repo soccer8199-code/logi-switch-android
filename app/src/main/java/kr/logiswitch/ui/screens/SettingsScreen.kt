@@ -72,6 +72,7 @@ fun SettingsScreen(
     otherPairedBluetooth: List<LogiDeviceEntry>,
     diagnosticLogs: List<String>,
     inputEvents: List<InputEventEntry>,
+    bleDiagRunning: Boolean,
     onCheckUpdate: () -> Unit,
     onInstallUpdate: (ReleaseInfo) -> Unit,
     onSaveChannelNames: (String, String, String) -> Unit,
@@ -349,11 +350,16 @@ fun SettingsScreen(
                         ) {
                             OutlinedButton(
                                 onClick = onRunBleDiagnostic,
+                                enabled = !bleDiagRunning,
                                 modifier = Modifier.weight(1f),
                                 shape = RoundedCornerShape(10.dp),
                                 contentPadding = PaddingValues(vertical = 10.dp, horizontal = 8.dp)
                             ) {
-                                Text("BLE GATT 진단", fontSize = 12.sp, color = LogiColors.Cyan)
+                                Text(
+                                    if (bleDiagRunning) "BLE 진단 중..." else "BLE GATT 진단",
+                                    fontSize = 12.sp,
+                                    color = LogiColors.Cyan
+                                )
                             }
                             OutlinedButton(
                                 onClick = onRunUsbDiagnostic,
