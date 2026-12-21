@@ -11,17 +11,35 @@ enum class TransportKind(val labelKo: String, val shortBadge: String) {
 enum class DeviceRole(val labelKo: String) {
     MOUSE("마우스"),
     KEYBOARD("키보드"),
+    TOUCHPAD("터치패드"),
+    COVER_KEYBOARD("커버 키보드"),
     OTHER("입력 기기")
 }
 
+enum class HidppControlCapability {
+    UNKNOWN,
+    AVAILABLE_USB,
+    AVAILABLE_BLE,
+    BLOCKED_BY_ANDROID_BLE
+}
+
+data class SwitchExecutionFeedback(
+    val succeeded: Boolean,
+    val blockedByAndroidOs: Boolean = false,
+    val title: String,
+    val detail: String
+)
+
 data class LogiDeviceEntry(
-    val id: String, // "ble:<MAC>", "usb:<deviceId>:slot:<1..6>", or "input:<id>"
+    val id: String, // "ble:<MAC>", "usb:<deviceId>:slot:<1..6>", or "input:<descriptorOrId>"
     val displayName: String,
     val subtitle: String,
     val transportKind: TransportKind,
     val deviceRole: DeviceRole = DeviceRole.OTHER,
     val isLogitech: Boolean = false,
     val isInputPeripheral: Boolean = true,
+    val isCoverOrTouchpad: Boolean = false,
+    val macSuffix: String? = null,
     val bleAddress: String? = null,
     val usbDeviceName: String? = null,
     val usbSlotIndex: Int = 0xFF,
@@ -34,13 +52,14 @@ data class LogiDeviceEntry(
 data class DeviceDiscoverySnapshot(
     val connectedPeripherals: List<LogiDeviceEntry> = emptyList(),
     val disconnectedPeripherals: List<LogiDeviceEntry> = emptyList(),
+    val coverAndTouchpadDevices: List<LogiDeviceEntry> = emptyList(),
     val otherPairedBluetooth: List<LogiDeviceEntry> = emptyList()
 ) {
     val allPeripherals: List<LogiDeviceEntry>
         get() = connectedPeripherals + disconnectedPeripherals
 
     val allDevices: List<LogiDeviceEntry>
-        get() = connectedPeripherals + disconnectedPeripherals + otherPairedBluetooth
+        get() = connectedPeripherals + disconnectedPeripherals + coverAndTouchpadDevices + otherPairedBluetooth
 }
 
 enum class MappedAction(val key: String, val labelKo: String) {
@@ -56,9 +75,9 @@ enum class MappedAction(val key: String, val labelKo: String) {
     SYSTEM_NOTIFICATIONS("sys_notif", "알림창 열기");
 
     fun labelWithChannels(channelNames: List<String>): String {
-        val ch1 = channelNames.getOrElse(0) { "회사 PC" }
-        val ch2 = channelNames.getOrElse(1) { "폴드8" }
-        val ch3 = channelNames.getOrElse(2) { "탭 S9 울트라" }
+        val ch1 = channelNames.getOrElse(0) { "채널 1" }
+        val ch2 = channelNames.getOrElse(1) { "채널 2" }
+        val ch3 = channelNames.getOrElse(2) { "채널 3" }
         return when (this) {
             SWITCH_HOST_1 -> "1번 기기 전환 ($ch1)"
             SWITCH_HOST_2 -> "2번 기기 전환 ($ch2)"
@@ -68,9 +87,9 @@ enum class MappedAction(val key: String, val labelKo: String) {
     }
 
     fun shortBadgeWithChannels(channelNames: List<String>): String {
-        val ch1 = channelNames.getOrElse(0) { "회사 PC" }
-        val ch2 = channelNames.getOrElse(1) { "폴드8" }
-        val ch3 = channelNames.getOrElse(2) { "탭 S9 울트라" }
+        val ch1 = channelNames.getOrElse(0) { "채널 1" }
+        val ch2 = channelNames.getOrElse(1) { "채널 2" }
+        val ch3 = channelNames.getOrElse(2) { "채널 3" }
         return when (this) {
             NONE -> "기본 동작"
             SWITCH_HOST_1 -> "1 · $ch1"

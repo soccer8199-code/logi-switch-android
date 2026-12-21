@@ -81,9 +81,9 @@ fun SettingsScreen(
     onClearDiagnostics: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    var ch1 by remember(channelNames) { mutableStateOf(channelNames.getOrElse(0) { "회사 PC" }) }
-    var ch2 by remember(channelNames) { mutableStateOf(channelNames.getOrElse(1) { "폴드8" }) }
-    var ch3 by remember(channelNames) { mutableStateOf(channelNames.getOrElse(2) { "탭 S9 울트라" }) }
+    var ch1 by remember(channelNames) { mutableStateOf(channelNames.getOrElse(0) { "채널 1" }) }
+    var ch2 by remember(channelNames) { mutableStateOf(channelNames.getOrElse(1) { "채널 2" }) }
+    var ch3 by remember(channelNames) { mutableStateOf(channelNames.getOrElse(2) { "채널 3" }) }
     var diagnosticsExpanded by remember { mutableStateOf(false) }
     var otherBtExpanded by remember { mutableStateOf(false) }
 

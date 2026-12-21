@@ -24,6 +24,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -48,6 +49,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -56,6 +59,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -73,8 +77,10 @@ import kr.logiswitch.data.AppPreferences
 import kr.logiswitch.data.DefaultRemappableButtons
 import kr.logiswitch.data.DeviceDiscoverySnapshot
 import kr.logiswitch.data.DiagnosticLogBus
+import kr.logiswitch.data.HidppControlCapability
 import kr.logiswitch.data.LogiDeviceEntry
 import kr.logiswitch.data.MappedAction
+import kr.logiswitch.data.SwitchExecutionFeedback
 import kr.logiswitch.service.LogiSwitchAccessibilityService
 import kr.logiswitch.transport.BleHidppTransport
 import kr.logiswitch.transport.DeviceDiscoveryManager
@@ -101,16 +107,18 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
     private var selectedTab by mutableIntStateOf(0)
     private var snapshot by mutableStateOf(DeviceDiscoverySnapshot())
     private var channelNames by mutableStateOf(AppPreferences.DEFAULT_CHANNEL_NAMES)
-    private var activeHostIndex by mutableIntStateOf(0)
+    private var confirmedHostIndex by mutableStateOf<Int?>(null)
+    private var localDeviceChannelIndex by mutableStateOf<Int?>(null)
     private var switchingHostIndex by mutableStateOf<Int?>(null)
-    private var lastSwitchMessage by mutableStateOf<String?>(null)
+    private var lastSwitchFeedback by mutableStateOf<SwitchExecutionFeedback?>(null)
+    private var hidppCapability by mutableStateOf(HidppControlCapability.UNKNOWN)
     private var hasBtPermission by mutableStateOf(true)
     private var isAccessibilityEnabled by mutableStateOf(false)
 
     private var followKeyboardEnabled by mutableStateOf(false)
     private var followKeyboardName by mutableStateOf("선택된 키보드 없음")
-    private var followTargetHostIndex by mutableIntStateOf(0)
-    private var groupSwitchMode by mutableStateOf(true)
+    private var followTargetHostIndex by mutableStateOf<Int?>(null)
+    private var groupSwitchMode by mutableStateOf(false)
 
     private var remapEnabled by mutableStateOf(true)
     private var isCapturingKey by mutableStateOf(false)
@@ -120,6 +128,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
     private var updateState by mutableStateOf(UpdateUiState())
     private var pendingInstallApk: File? = null
 
+    private var showChannelEditorDialog by mutableStateOf(false)
     private var showFollowKeyboardDialog by mutableStateOf(false)
     private var showBleDiagDialog by mutableStateOf(false)
 
@@ -242,7 +251,6 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
         DiagnosticLogBus.onNextKeyCaptured = null
     }
 
-    // InputManager.InputDeviceListener callbacks for instant real-time peripheral updates
     override fun onInputDeviceAdded(deviceId: Int) = refreshDevicesAsync()
     override fun onInputDeviceRemoved(deviceId: Int) = refreshDevicesAsync()
     override fun onInputDeviceChanged(deviceId: Int) = refreshDevicesAsync()
@@ -303,9 +311,11 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                 0 -> DevicesScreen(
                     snapshot = snapshot,
                     channelNames = channelNames,
-                    activeHostIndex = activeHostIndex,
+                    confirmedHostIndex = confirmedHostIndex,
+                    localDeviceChannelIndex = localDeviceChannelIndex,
                     switchingHostIndex = switchingHostIndex,
-                    lastSwitchMessage = lastSwitchMessage,
+                    lastSwitchFeedback = lastSwitchFeedback,
+                    hidppCapability = hidppCapability,
                     hasBtPermission = hasBtPermission,
                     isAccessibilityEnabled = a11yActive,
                     updateAvailable = updateState.updateAvailable,
@@ -324,7 +334,12 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                     onRequestBtPermission = { requestBtPermissions() },
                     onOpenAccessibilitySettings = { openAccessibilitySettings() },
                     onSwitchHost = { idx -> triggerHostSwitch(idx) },
+                    onOpenChannelEditor = { showChannelEditorDialog = true },
+                    onOpenDiagnostics = { selectedTab = 2 },
                     onToggleFollowKeyboard = { enabled ->
+                        if (enabled && followTargetHostIndex == null) {
+                            Toast.makeText(this, "먼저 키보드가 끊길 때 이동할 대상 채널(1·2·3)을 선택하세요", Toast.LENGTH_SHORT).show()
+                        }
                         prefs.followKeyboardEnabled = enabled
                         followKeyboardEnabled = enabled
                         if (enabled && prefs.followKeyboardAddress == null) {
@@ -376,11 +391,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                     onCheckUpdate = { checkForUpdates(silent = false) },
                     onInstallUpdate = { release -> downloadAndInstallUpdate(release) },
                     onSaveChannelNames = { c1, c2, c3 ->
-                        prefs.setChannelName(0, c1)
-                        prefs.setChannelName(1, c2)
-                        prefs.setChannelName(2, c3)
-                        channelNames = prefs.getAllChannelNames()
-                        Toast.makeText(this, "채널 이름이 저장되었습니다", Toast.LENGTH_SHORT).show()
+                        saveChannelNames(c1, c2, c3, localDeviceChannelIndex)
                     },
                     onRunBleDiagnostic = { showBleDiagDialog = true },
                     onRunUsbDiagnostic = { runUsbDiagnostic() },
@@ -393,6 +404,18 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                     modifier = contentMod
                 )
             }
+        }
+
+        if (showChannelEditorDialog) {
+            ChannelEditorDialog(
+                initialNames = channelNames,
+                initialLocalSlot = localDeviceChannelIndex,
+                onSave = { c1, c2, c3, localSlot ->
+                    saveChannelNames(c1, c2, c3, localSlot)
+                    showChannelEditorDialog = false
+                },
+                onDismiss = { showChannelEditorDialog = false }
+            )
         }
 
         if (showFollowKeyboardDialog) {
@@ -441,6 +464,86 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
     )
 
     @Composable
+    private fun ChannelEditorDialog(
+        initialNames: List<String>,
+        initialLocalSlot: Int?,
+        onSave: (String, String, String, Int?) -> Unit,
+        onDismiss: () -> Unit
+    ) {
+        var c1 by remember { mutableStateOf(initialNames.getOrElse(0) { "채널 1" }) }
+        var c2 by remember { mutableStateOf(initialNames.getOrElse(1) { "채널 2" }) }
+        var c3 by remember { mutableStateOf(initialNames.getOrElse(2) { "채널 3" }) }
+        var localSlot by remember { mutableStateOf(initialLocalSlot) }
+
+        val tfColors = OutlinedTextFieldDefaults.colors(
+            focusedBorderColor = LogiColors.Cyan,
+            unfocusedBorderColor = LogiColors.Border,
+            focusedTextColor = LogiColors.TextPrimary,
+            unfocusedTextColor = LogiColors.TextPrimary,
+            focusedLabelColor = LogiColors.Cyan,
+            unfocusedLabelColor = LogiColors.TextSecondary
+        )
+
+        AlertDialog(
+            onDismissRequest = onDismiss,
+            containerColor = LogiColors.Card,
+            titleContentColor = LogiColors.TextPrimary,
+            textContentColor = LogiColors.TextSecondary,
+            title = { Text("Easy-Switch 채널 지정·편집", fontSize = 17.sp, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "마우스 바닥의 1·2·3번에 실제 페어링된 기기 이름을 입력하세요.",
+                        fontSize = 12.sp,
+                        color = LogiColors.TextSecondary
+                    )
+                    OutlinedTextField(value = c1, onValueChange = { c1 = it }, label = { Text("1번 채널") }, singleLine = true, colors = tfColors)
+                    OutlinedTextField(value = c2, onValueChange = { c2 = it }, label = { Text("2번 채널") }, singleLine = true, colors = tfColors)
+                    OutlinedTextField(value = c3, onValueChange = { c3 = it }, label = { Text("3번 채널") }, singleLine = true, colors = tfColors)
+
+                    Text(
+                        text = "이 안드로이드 기기가 페어링된 번호 (선택)",
+                        fontSize = 12.sp,
+                        color = LogiColors.TextSecondary
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        for (idx in 0..2) {
+                            val picked = localSlot == idx
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(if (picked) LogiColors.Mint.copy(alpha = 0.18f) else LogiColors.Elevated)
+                                    .border(1.dp, if (picked) LogiColors.Mint else LogiColors.Border, RoundedCornerShape(10.dp))
+                                    .clickable { localSlot = if (picked) null else idx }
+                                    .padding(vertical = 8.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "${idx + 1}번",
+                                    color = if (picked) LogiColors.Mint else LogiColors.TextSecondary,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { onSave(c1, c2, c3, localSlot) }) {
+                    Text("저장", color = LogiColors.Cyan, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = onDismiss) {
+                    Text("취소", color = LogiColors.TextSecondary)
+                }
+            }
+        )
+    }
+
+    @Composable
     private fun BluetoothDevicePickerDialog(
         title: String,
         devices: List<LogiDeviceEntry>,
@@ -462,6 +565,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         items(devices, key = { it.id }) { dev ->
+                            val label = if (dev.macSuffix != null) "${dev.displayName} (${dev.macSuffix})" else dev.displayName
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -480,7 +584,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                                 Spacer(modifier = Modifier.width(10.dp))
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = dev.displayName,
+                                        text = label,
                                         color = LogiColors.TextPrimary,
                                         fontSize = 14.sp,
                                         fontWeight = FontWeight.SemiBold
@@ -510,13 +614,24 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
     // -------------------------------------------------------------------------
     private fun loadPrefsToState() {
         channelNames = prefs.getAllChannelNames()
-        activeHostIndex = prefs.lastActiveHostIndex
+        confirmedHostIndex = prefs.confirmedHostIndex
+        localDeviceChannelIndex = prefs.localDeviceChannelIndex
         followKeyboardEnabled = prefs.followKeyboardEnabled
         followKeyboardName = prefs.followKeyboardName
         followTargetHostIndex = prefs.followTargetHostIndex
         groupSwitchMode = prefs.groupSwitchMode
         remapEnabled = prefs.remapEnabled
         reloadButtonActions()
+    }
+
+    private fun saveChannelNames(c1: String, c2: String, c3: String, localSlot: Int?) {
+        prefs.setChannelName(0, c1)
+        prefs.setChannelName(1, c2)
+        prefs.setChannelName(2, c3)
+        prefs.localDeviceChannelIndex = localSlot
+        channelNames = prefs.getAllChannelNames()
+        localDeviceChannelIndex = localSlot
+        Toast.makeText(this, "채널 설정이 저장되었습니다", Toast.LENGTH_SHORT).show()
     }
 
     private fun reloadButtonActions() {
@@ -532,23 +647,38 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                 coordinator.refreshSnapshot()
             }
             snapshot = snap
+            val fastCap = coordinator.detectFastCapability(snap)
+            if (fastCap == HidppControlCapability.AVAILABLE_USB) {
+                hidppCapability = HidppControlCapability.AVAILABLE_USB
+            }
         }
     }
 
     private fun triggerHostSwitch(hostIndex: Int) {
         switchingHostIndex = hostIndex
-        val alias = channelNames.getOrElse(hostIndex) { "${hostIndex + 1}번" }
-        lastSwitchMessage = "${hostIndex + 1}번 ($alias)으로 전환 중..."
+        val alias = channelNames.getOrElse(hostIndex) { "채널 ${hostIndex + 1}" }
+        lastSwitchFeedback = SwitchExecutionFeedback(
+            succeeded = false,
+            blockedByAndroidOs = false,
+            title = "${hostIndex + 1}번 ($alias) 전환 시도 중...",
+            detail = "HID++ 2.0 CHANGE_HOST(0x1814) 명령을 전송하고 있습니다."
+        )
         lifecycleScope.launch {
-            val report = withContext(Dispatchers.IO) {
-                coordinator.switchToHost(hostIndex, prefs.groupSwitchMode)
+            val outcome = withContext(Dispatchers.IO) {
+                coordinator.switchToHostDetailed(hostIndex, prefs.groupSwitchMode)
             }
             switchingHostIndex = null
-            if (report.successCount > 0) {
-                activeHostIndex = hostIndex
-                lastSwitchMessage = "${hostIndex + 1}번 ($alias) 전환 완료"
-            } else {
-                lastSwitchMessage = "${hostIndex + 1}번 ($alias) 전환 실패 — 기기 연결 상태를 확인해주세요"
+            lastSwitchFeedback = outcome.feedback
+            hidppCapability = outcome.detectedCapability
+            if (outcome.report.successCount > 0) {
+                confirmedHostIndex = hostIndex
+            }
+            if (outcome.detectedCapability == HidppControlCapability.BLOCKED_BY_ANDROID_BLE) {
+                // Auto-disable follow mode when OS blocks BLE HID++ so it never misleads the user
+                if (prefs.followKeyboardEnabled) {
+                    prefs.followKeyboardEnabled = false
+                    followKeyboardEnabled = false
+                }
             }
             refreshDevicesAsync()
         }
@@ -684,7 +814,9 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
     private fun copyDiagnosticsToClipboard() {
         val report = buildString {
             appendLine("=== LogiSwitch v${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE}) ===")
-            appendLine("연결된 기기: ${snapshot.connectedPeripherals.joinToString { "${it.displayName}(${it.transportKind.shortBadge})" }.ifEmpty { "없음" }}")
+            appendLine("HID++ 제어 상태: $hidppCapability")
+            appendLine("연결된 외부 기기: ${snapshot.connectedPeripherals.joinToString { "${it.displayName}(${it.transportKind.shortBadge})" }.ifEmpty { "없음" }}")
+            appendLine("커버/내장 입력장치: ${snapshot.coverAndTouchpadDevices.joinToString { it.displayName }.ifEmpty { "없음" }}")
             appendLine("대기 중 기기: ${snapshot.disconnectedPeripherals.joinToString { it.displayName }.ifEmpty { "없음" }}")
             appendLine()
             appendLine("--- 실시간 입력 모니터 ---")

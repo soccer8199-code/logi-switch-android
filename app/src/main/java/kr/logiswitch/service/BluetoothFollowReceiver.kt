@@ -56,11 +56,18 @@ class BluetoothFollowReceiver : BroadcastReceiver() {
 
         when (action) {
             BluetoothDevice.ACTION_ACL_DISCONNECTED -> {
-                val debounceMs = prefs.followDebounceMs
                 val targetHost = prefs.followTargetHostIndex
+                if (targetHost == null) {
+                    DiagnosticLogBus.log(
+                        "FOLLOW",
+                        "감시 키보드($devName) 연결 해제 감지 — 이동할 대상 채널이 지정되지 않아 건너뜀"
+                    )
+                    return
+                }
+                val debounceMs = prefs.followDebounceMs
                 DiagnosticLogBus.log(
                     "FOLLOW",
-                    "감시 키보드($devName) 연결 해제 감지 → ${debounceMs}ms 디바운스 후 호스트 ${targetHost + 1}번 자동 전환 예약"
+                    "감시 키보드($devName) 연결 해제 감지 → ${debounceMs}ms 디바운스 후 호스트 ${targetHost + 1}번 자동 전환 시도"
                 )
                 FollowKeyboardController.scheduleSwitch(
                     context = context.applicationContext,

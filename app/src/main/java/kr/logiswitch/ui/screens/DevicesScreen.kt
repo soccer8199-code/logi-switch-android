@@ -1,5 +1,6 @@
 package kr.logiswitch.ui.screens
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -22,11 +23,17 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AccessibilityNew
 import androidx.compose.material.icons.rounded.Bluetooth
+import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.Mouse
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.SystemUpdate
+import androidx.compose.material.icons.rounded.Tablet
+import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material.icons.rounded.Usb
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -35,6 +42,10 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -47,7 +58,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kr.logiswitch.data.DeviceDiscoverySnapshot
 import kr.logiswitch.data.DeviceRole
+import kr.logiswitch.data.HidppControlCapability
 import kr.logiswitch.data.LogiDeviceEntry
+import kr.logiswitch.data.SwitchExecutionFeedback
 import kr.logiswitch.data.TransportKind
 import kr.logiswitch.ui.components.MxMasterHeroIllustration
 import kr.logiswitch.ui.theme.LogiColors
@@ -56,28 +69,33 @@ import kr.logiswitch.ui.theme.LogiColors
 fun DevicesScreen(
     snapshot: DeviceDiscoverySnapshot,
     channelNames: List<String>,
-    activeHostIndex: Int,
+    confirmedHostIndex: Int?,
+    localDeviceChannelIndex: Int?,
     switchingHostIndex: Int?,
-    lastSwitchMessage: String?,
+    lastSwitchFeedback: SwitchExecutionFeedback?,
+    hidppCapability: HidppControlCapability,
     hasBtPermission: Boolean,
     isAccessibilityEnabled: Boolean,
     updateAvailable: Boolean,
     followKeyboardEnabled: Boolean,
     followKeyboardName: String,
-    followTargetHostIndex: Int,
+    followTargetHostIndex: Int?,
     groupSwitchMode: Boolean,
     onRefreshDevices: () -> Unit,
     onUpdateIconClick: () -> Unit,
     onRequestBtPermission: () -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
     onSwitchHost: (Int) -> Unit,
+    onOpenChannelEditor: () -> Unit,
+    onOpenDiagnostics: () -> Unit,
     onToggleFollowKeyboard: (Boolean) -> Unit,
     onPickFollowKeyboard: () -> Unit,
     onSelectFollowTargetHost: (Int) -> Unit,
     onToggleGroupSwitchMode: (Boolean) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    // Identify primary Logitech hero device (prefer connected Logitech mouse/USB, then any connected mouse, then paired Logitech)
+    var coverSectionExpanded by remember { mutableStateOf(false) }
+
     val connectedLogiHero = snapshot.connectedPeripherals.firstOrNull {
         it.isLogitech && it.deviceRole == DeviceRole.MOUSE
     } ?: snapshot.connectedPeripherals.firstOrNull { it.isLogitech }
@@ -158,7 +176,7 @@ fun DevicesScreen(
             }
         }
 
-        // 3. Empty live-connection notice when zero mice/keyboards are currently connected
+        // 3. Empty live-connection notice when zero external mice/keyboards are currently connected
         if (snapshot.connectedPeripherals.isEmpty()) {
             item {
                 Box(
@@ -180,7 +198,7 @@ fun DevicesScreen(
                                 .background(LogiColors.TextMuted)
                         )
                         Text(
-                            text = "현재 연결된 마우스·키보드가 없습니다. 기기를 연결하면 자동으로 표시됩니다.",
+                            text = "현재 연결된 외부 마우스·키보드가 없습니다. 기기를 연결하면 자동으로 표시됩니다.",
                             color = LogiColors.TextSecondary,
                             fontSize = 13.sp,
                             lineHeight = 19.sp
@@ -196,18 +214,22 @@ fun DevicesScreen(
                 heroDevice = heroDevice,
                 connected = heroConnected,
                 channelNames = channelNames,
-                activeHostIndex = activeHostIndex,
+                confirmedHostIndex = confirmedHostIndex,
+                localDeviceChannelIndex = localDeviceChannelIndex,
                 switchingHostIndex = switchingHostIndex,
-                lastSwitchMessage = lastSwitchMessage,
-                onSwitchHost = onSwitchHost
+                lastSwitchFeedback = lastSwitchFeedback,
+                hidppCapability = hidppCapability,
+                onSwitchHost = onSwitchHost,
+                onOpenChannelEditor = onOpenChannelEditor,
+                onOpenDiagnostics = onOpenDiagnostics
             )
         }
 
-        // 5. Other Currently Connected Mice / Keyboards (bright active cards)
+        // 5. Other Currently Connected External Mice / Keyboards
         if (otherConnectedPeripherals.isNotEmpty()) {
             item {
                 Text(
-                    text = "지금 연결된 기기",
+                    text = "지금 연결된 외부 기기",
                     color = LogiColors.TextSecondary,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -219,10 +241,11 @@ fun DevicesScreen(
             }
         }
 
-        // 6. Keyboard Sync Card (1-line toggles)
+        // 6. Keyboard Sync Card (Honest trigger/direction/limit + auto-disable when BLE HID++ blocked)
         item {
             KeyboardSyncCard(
                 channelNames = channelNames,
+                hidppCapability = hidppCapability,
                 followKeyboardEnabled = followKeyboardEnabled,
                 followKeyboardName = followKeyboardName,
                 followTargetHostIndex = followTargetHostIndex,
@@ -234,7 +257,59 @@ fun DevicesScreen(
             )
         }
 
-        // 7. Disconnected Paired Input Devices (muted section)
+        // 7. Separated Tablet Cover / Built-in Touchpad Section (Book Cover Keyboard, sec_touchpad_pogo)
+        if (snapshot.coverAndTouchpadDevices.isNotEmpty()) {
+            item {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(LogiColors.Card)
+                        .border(1.dp, LogiColors.Border, RoundedCornerShape(16.dp))
+                        .padding(horizontal = 14.dp, vertical = 10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { coverSectionExpanded = !coverSectionExpanded },
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Tablet,
+                            contentDescription = null,
+                            tint = LogiColors.TextMuted,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "태블릿 커버 · 내장 입력장치 (${snapshot.coverAndTouchpadDevices.size})",
+                            color = LogiColors.TextSecondary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Icon(
+                            imageVector = if (coverSectionExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                            contentDescription = null,
+                            tint = LogiColors.TextMuted,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                    AnimatedVisibility(visible = coverSectionExpanded) {
+                        Column(
+                            modifier = Modifier.padding(top = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            snapshot.coverAndTouchpadDevices.forEach { dev ->
+                                PeripheralStatusCard(device = dev, dimmed = true)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 8. Disconnected Paired External Input Devices (muted section)
         if (disconnectedPeripherals.isNotEmpty()) {
             item {
                 Text(
@@ -330,17 +405,26 @@ private fun MxMasterHeroCard(
     heroDevice: LogiDeviceEntry?,
     connected: Boolean,
     channelNames: List<String>,
-    activeHostIndex: Int,
+    confirmedHostIndex: Int?,
+    localDeviceChannelIndex: Int?,
     switchingHostIndex: Int?,
-    lastSwitchMessage: String?,
-    onSwitchHost: (Int) -> Unit
+    lastSwitchFeedback: SwitchExecutionFeedback?,
+    hidppCapability: HidppControlCapability,
+    onSwitchHost: (Int) -> Unit,
+    onOpenChannelEditor: () -> Unit,
+    onOpenDiagnostics: () -> Unit
 ) {
     val deviceTitle = heroDevice?.displayName ?: "MX Master 4"
-    val statusText = when {
-        connected && heroDevice?.transportKind == TransportKind.USB_RECEIVER -> "연결됨 (USB-C Bolt)"
-        connected && heroDevice?.transportKind == TransportKind.BLE -> "연결됨 (Bluetooth)"
-        connected -> "연결됨"
+    val localConnText = when {
+        connected && heroDevice?.transportKind == TransportKind.USB_RECEIVER -> "현재 기기에 연결됨 (USB-C Bolt)"
+        connected && heroDevice?.transportKind == TransportKind.BLE -> "현재 기기에 연결됨 (Bluetooth)"
+        connected -> "현재 기기에 연결됨"
         else -> "미연결"
+    }
+    val channelStatusText = when {
+        confirmedHostIndex != null -> "확인된 채널: ${confirmedHostIndex + 1}번 (${channelNames.getOrElse(confirmedHostIndex) { "" }})"
+        localDeviceChannelIndex != null -> "지정된 이 기기 채널: ${localDeviceChannelIndex + 1}번 (실제 전환 미확인)"
+        else -> "활성 채널 미확인"
     }
     val statusDotColor = if (connected) LogiColors.Mint else LogiColors.TextMuted
     val cardBorder = if (connected) LogiColors.Cyan.copy(alpha = 0.35f) else LogiColors.Border
@@ -352,9 +436,9 @@ private fun MxMasterHeroCard(
             .background(LogiColors.Card)
             .border(1.dp, cardBorder, RoundedCornerShape(22.dp))
             .padding(18.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
+        verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // Hero header row: Illustration + Name + Connection Status Badge
+        // Hero header row: Illustration + Name + Local Connection Badge + Channel Verification Badge
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically
@@ -364,7 +448,7 @@ private fun MxMasterHeroCard(
                 modifier = Modifier.size(width = 74.dp, height = 84.dp)
             )
             Spacer(modifier = Modifier.width(14.dp))
-            Column(modifier = Modifier.weight(1f)) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(
                     text = deviceTitle,
                     color = LogiColors.TextPrimary,
@@ -373,7 +457,6 @@ private fun MxMasterHeroCard(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                Spacer(modifier = Modifier.height(6.dp))
                 Row(
                     modifier = Modifier
                         .clip(RoundedCornerShape(999.dp))
@@ -381,7 +464,7 @@ private fun MxMasterHeroCard(
                             if (connected) LogiColors.Mint.copy(alpha = 0.14f)
                             else LogiColors.Elevated
                         )
-                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Box(
@@ -392,41 +475,85 @@ private fun MxMasterHeroCard(
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
-                        text = statusText,
+                        text = localConnText,
                         color = if (connected) LogiColors.Mint else LogiColors.TextMuted,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold
                     )
                 }
+                Text(
+                    text = channelStatusText,
+                    color = if (confirmedHostIndex != null) LogiColors.Cyan else LogiColors.TextMuted,
+                    fontSize = 11.sp
+                )
             }
         }
 
-        // Easy-Switch 1 · 2 · 3 Big Channel Buttons
+        // Easy-Switch 1 · 2 · 3 Header + Direct Edit Button
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(
-                text = "Easy-Switch 기기 전환",
-                color = LogiColors.TextSecondary,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Medium
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Easy-Switch 기기 전환",
+                    color = LogiColors.TextSecondary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.weight(1f)
+                )
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(LogiColors.Elevated)
+                        .clickable(onClick = onOpenChannelEditor)
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Edit,
+                        contentDescription = null,
+                        tint = LogiColors.Cyan,
+                        modifier = Modifier.size(13.dp)
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = "채널 지정·편집",
+                        color = LogiColors.Cyan,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 for (index in 0..2) {
-                    val isSelected = activeHostIndex == index
+                    // Only highlight when genuinely confirmed via HID++ (NO arbitrary default highlight!)
+                    val isConfirmedActive = confirmedHostIndex == index
+                    val isLocalSlot = localDeviceChannelIndex == index
                     val isBusy = switchingHostIndex == index
-                    val alias = channelNames.getOrElse(index) { "${index + 1}번" }
+                    val alias = channelNames.getOrElse(index) { "채널 ${index + 1}" }
 
-                    val bg = if (isSelected) LogiColors.Cyan.copy(alpha = 0.16f) else LogiColors.Elevated
-                    val border = if (isSelected) LogiColors.Cyan else LogiColors.Border
+                    val bg = when {
+                        isConfirmedActive -> LogiColors.Cyan.copy(alpha = 0.16f)
+                        isLocalSlot -> LogiColors.Mint.copy(alpha = 0.10f)
+                        else -> LogiColors.Elevated
+                    }
+                    val border = when {
+                        isConfirmedActive -> LogiColors.Cyan
+                        isLocalSlot -> LogiColors.Mint.copy(alpha = 0.55f)
+                        else -> LogiColors.Border
+                    }
 
                     Column(
                         modifier = Modifier
                             .weight(1f)
                             .clip(RoundedCornerShape(16.dp))
                             .background(bg)
-                            .border(if (isSelected) 1.5.dp else 1.dp, border, RoundedCornerShape(16.dp))
+                            .border(if (isConfirmedActive) 1.5.dp else 1.dp, border, RoundedCornerShape(16.dp))
                             .clickable(enabled = switchingHostIndex == null) { onSwitchHost(index) }
                             .padding(vertical = 14.dp, horizontal = 6.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
@@ -436,19 +563,19 @@ private fun MxMasterHeroCard(
                             modifier = Modifier
                                 .size(34.dp)
                                 .clip(CircleShape)
-                                .background(if (isSelected) LogiColors.Cyan else LogiColors.Card),
+                                .background(if (isConfirmedActive) LogiColors.Cyan else LogiColors.Card),
                             contentAlignment = Alignment.Center
                         ) {
                             if (isBusy) {
                                 CircularProgressIndicator(
                                     modifier = Modifier.size(18.dp),
                                     strokeWidth = 2.dp,
-                                    color = if (isSelected) LogiColors.Background else LogiColors.Cyan
+                                    color = if (isConfirmedActive) LogiColors.Background else LogiColors.Cyan
                                 )
                             } else {
                                 Text(
                                     text = "${index + 1}",
-                                    color = if (isSelected) Color(0xFF061620) else LogiColors.TextPrimary,
+                                    color = if (isConfirmedActive) Color(0xFF061620) else LogiColors.TextPrimary,
                                     fontSize = 16.sp,
                                     fontWeight = FontWeight.Bold
                                 )
@@ -456,26 +583,85 @@ private fun MxMasterHeroCard(
                         }
                         Text(
                             text = alias,
-                            color = if (isSelected) LogiColors.TextPrimary else LogiColors.TextSecondary,
+                            color = if (isConfirmedActive) LogiColors.TextPrimary else LogiColors.TextSecondary,
                             fontSize = 12.sp,
-                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                            fontWeight = if (isConfirmedActive) FontWeight.SemiBold else FontWeight.Medium,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             textAlign = TextAlign.Center
                         )
+                        if (isLocalSlot) {
+                            Text(
+                                text = "이 기기",
+                                color = LogiColors.Mint,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
                     }
                 }
             }
+
+            Text(
+                text = "안내: 마우스 바닥 Easy-Switch 1·2·3번의 실제 페어링 순서와 맞춰 이름을 지정하세요.",
+                color = LogiColors.TextMuted,
+                fontSize = 11.sp
+            )
         }
 
-        if (!lastSwitchMessage.isNullOrBlank()) {
-            Text(
-                text = lastSwitchMessage,
-                color = LogiColors.TextSecondary,
-                fontSize = 12.sp,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis
-            )
+        // Honest switch feedback or OS BLE HID++ restriction diagnostic banner
+        if (lastSwitchFeedback != null) {
+            val isBlocked = lastSwitchFeedback.blockedByAndroidOs || hidppCapability == HidppControlCapability.BLOCKED_BY_ANDROID_BLE
+            val accent = when {
+                lastSwitchFeedback.succeeded -> LogiColors.Mint
+                isBlocked -> LogiColors.Amber
+                else -> LogiColors.Coral
+            }
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(accent.copy(alpha = 0.10f))
+                    .border(1.dp, accent.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (!lastSwitchFeedback.succeeded) {
+                        Icon(
+                            imageVector = Icons.Rounded.WarningAmber,
+                            contentDescription = null,
+                            tint = accent,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                    }
+                    Text(
+                        text = lastSwitchFeedback.title,
+                        color = accent,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                Text(
+                    text = lastSwitchFeedback.detail,
+                    color = LogiColors.TextSecondary,
+                    fontSize = 12.sp,
+                    lineHeight = 17.sp
+                )
+                if (!lastSwitchFeedback.succeeded) {
+                    Text(
+                        text = "진단 로그 보기 · BLE GATT 진단 →",
+                        color = LogiColors.Cyan,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier
+                            .padding(top = 2.dp)
+                            .clickable(onClick = onOpenDiagnostics)
+                    )
+                }
+            }
         }
     }
 }
@@ -487,7 +673,8 @@ private fun PeripheralStatusCard(
 ) {
     val icon = when (device.deviceRole) {
         DeviceRole.MOUSE -> Icons.Rounded.Mouse
-        DeviceRole.KEYBOARD -> Icons.Rounded.Keyboard
+        DeviceRole.KEYBOARD, DeviceRole.COVER_KEYBOARD -> Icons.Rounded.Keyboard
+        DeviceRole.TOUCHPAD -> Icons.Rounded.TouchApp
         DeviceRole.OTHER -> if (device.transportKind == TransportKind.USB_RECEIVER) {
             Icons.Rounded.Usb
         } else {
@@ -502,15 +689,21 @@ private fun PeripheralStatusCard(
         else -> "미연결"
     }
 
+    val displayTitle = if (device.macSuffix != null) {
+        "${device.displayName} (${device.macSuffix})"
+    } else {
+        device.displayName
+    }
+
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .alpha(if (dimmed) 0.58f else 1f)
+            .alpha(if (dimmed) 0.62f else 1f)
             .clip(RoundedCornerShape(16.dp))
             .background(if (dimmed) LogiColors.Card else LogiColors.Elevated)
             .border(
                 width = 1.dp,
-                color = if (device.connected) LogiColors.Mint.copy(alpha = 0.35f) else LogiColors.Border,
+                color = if (device.connected && !dimmed) LogiColors.Mint.copy(alpha = 0.35f) else LogiColors.Border,
                 shape = RoundedCornerShape(16.dp)
             )
             .padding(horizontal = 14.dp, vertical = 12.dp),
@@ -526,7 +719,7 @@ private fun PeripheralStatusCard(
             Icon(
                 imageVector = icon,
                 contentDescription = device.deviceRole.labelKo,
-                tint = if (device.connected) LogiColors.Cyan else LogiColors.TextMuted,
+                tint = if (device.connected && !dimmed) LogiColors.Cyan else LogiColors.TextMuted,
                 modifier = Modifier.size(22.dp)
             )
         }
@@ -535,7 +728,7 @@ private fun PeripheralStatusCard(
 
         Column(modifier = Modifier.weight(1f)) {
             Text(
-                text = device.displayName,
+                text = displayTitle,
                 color = LogiColors.TextPrimary,
                 fontSize = 14.sp,
                 fontWeight = FontWeight.SemiBold,
@@ -553,7 +746,7 @@ private fun PeripheralStatusCard(
                 Spacer(modifier = Modifier.width(6.dp))
                 Text(
                     text = "${device.deviceRole.labelKo} · $badgeLabel",
-                    color = if (device.connected) LogiColors.Mint else LogiColors.TextMuted,
+                    color = if (device.connected && !dimmed) LogiColors.Mint else LogiColors.TextMuted,
                     fontSize = 12.sp
                 )
             }
@@ -564,15 +757,18 @@ private fun PeripheralStatusCard(
 @Composable
 private fun KeyboardSyncCard(
     channelNames: List<String>,
+    hidppCapability: HidppControlCapability,
     followKeyboardEnabled: Boolean,
     followKeyboardName: String,
-    followTargetHostIndex: Int,
+    followTargetHostIndex: Int?,
     groupSwitchMode: Boolean,
     onToggleFollowKeyboard: (Boolean) -> Unit,
     onPickFollowKeyboard: () -> Unit,
     onSelectFollowTargetHost: (Int) -> Unit,
     onToggleGroupSwitchMode: (Boolean) -> Unit
 ) {
+    val bleBlocked = hidppCapability == HidppControlCapability.BLOCKED_BY_ANDROID_BLE
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -597,24 +793,24 @@ private fun KeyboardSyncCard(
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = "한무무 키보드 따라가기",
-                    color = LogiColors.TextPrimary,
+                    color = if (bleBlocked) LogiColors.TextMuted else LogiColors.TextPrimary,
                     fontSize = 15.sp,
                     fontWeight = FontWeight.SemiBold
                 )
                 Text(
-                    text = if (followKeyboardEnabled) {
-                        "감시 중: $followKeyboardName"
-                    } else {
-                        "키보드가 다른 기기로 넘어가면 마우스도 따라 전환"
+                    text = when {
+                        bleBlocked -> "비활성: BLE 직결 전환이 OS에서 차단됨 (USB-C Bolt 필요)"
+                        followKeyboardEnabled -> "감시 중: $followKeyboardName · 이 기기에서 끊길 때 지정 채널로 전환"
+                        else -> "트리거: 키보드가 이 기기에서 끊길 때 → 지정한 다른 채널로 전환 (단방향)"
                     },
-                    color = LogiColors.TextSecondary,
+                    color = if (bleBlocked) LogiColors.Amber else LogiColors.TextSecondary,
                     fontSize = 12.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    lineHeight = 16.sp
                 )
             }
             Switch(
-                checked = followKeyboardEnabled,
+                checked = !bleBlocked && followKeyboardEnabled,
+                enabled = !bleBlocked,
                 onCheckedChange = onToggleFollowKeyboard,
                 colors = SwitchDefaults.colors(
                     checkedThumbColor = Color(0xFF061620),
@@ -625,9 +821,9 @@ private fun KeyboardSyncCard(
             )
         }
 
-        // Compact target channel chips (1 / 2 / 3) + keyboard selector chip
+        // Compact target channel chips (1 / 2 / 3) — NO arbitrary default highlight when null!
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().alpha(if (bleBlocked) 0.5f else 1f),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -643,7 +839,7 @@ private fun KeyboardSyncCard(
                             if (selected) LogiColors.Cyan else LogiColors.Border,
                             RoundedCornerShape(10.dp)
                         )
-                        .clickable { onSelectFollowTargetHost(idx) }
+                        .clickable(enabled = !bleBlocked) { onSelectFollowTargetHost(idx) }
                         .padding(vertical = 8.dp, horizontal = 6.dp),
                     contentAlignment = Alignment.Center
                 ) {
@@ -662,7 +858,7 @@ private fun KeyboardSyncCard(
                     .clip(RoundedCornerShape(10.dp))
                     .background(LogiColors.Elevated)
                     .border(1.dp, LogiColors.Border, RoundedCornerShape(10.dp))
-                    .clickable(onClick = onPickFollowKeyboard)
+                    .clickable(enabled = !bleBlocked, onClick = onPickFollowKeyboard)
                     .padding(vertical = 8.dp, horizontal = 10.dp),
                 contentAlignment = Alignment.Center
             ) {
@@ -685,18 +881,19 @@ private fun KeyboardSyncCard(
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = "로지텍 키보드 동시 전환",
-                    color = LogiColors.TextPrimary,
+                    color = if (bleBlocked) LogiColors.TextMuted else LogiColors.TextPrimary,
                     fontSize = 15.sp,
                     fontWeight = FontWeight.SemiBold
                 )
                 Text(
-                    text = "마우스 전환 시 연결된 로지텍 키보드도 함께 이동",
+                    text = "마우스 전환 시 연결된 로지텍 키보드도 함께 이동 (HID++ 지원 시)",
                     color = LogiColors.TextSecondary,
                     fontSize = 12.sp
                 )
             }
             Switch(
-                checked = groupSwitchMode,
+                checked = !bleBlocked && groupSwitchMode,
+                enabled = !bleBlocked,
                 onCheckedChange = onToggleGroupSwitchMode,
                 colors = SwitchDefaults.colors(
                     checkedThumbColor = Color(0xFF061620),

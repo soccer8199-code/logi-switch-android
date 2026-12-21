@@ -4,8 +4,11 @@ import android.content.Context
 import android.content.SharedPreferences
 
 /**
- * Persistent SharedPreferences store for channel aliases, device groups,
- * button mappings, and external BT keyboard ("한무무") auto-follow settings.
+ * Persistent SharedPreferences store for channel aliases, verified channel state,
+ * device groups, button mappings, and external BT keyboard auto-follow settings.
+ *
+ * Avoids arbitrary default channel highlights: confirmedHostIndex and followTargetHostIndex
+ * default to null (unconfirmed / unset) until verified via HID++ or explicitly chosen by the user.
  */
 class AppPreferences(context: Context) {
     private val prefs: SharedPreferences =
@@ -31,9 +34,31 @@ class AppPreferences(context: Context) {
         getChannelName(2)
     )
 
+    // --- Confirmed Host State (null = unconfirmed; never guessed) ---
+    var confirmedHostIndex: Int?
+        get() {
+            val v = prefs.getInt(KEY_CONFIRMED_HOST_INDEX, -1)
+            return if (v in 0..2) v else null
+        }
+        set(value) {
+            val stored = if (value != null && value in 0..2) value else -1
+            prefs.edit().putInt(KEY_CONFIRMED_HOST_INDEX, stored).apply()
+        }
+
+    /** Optional user-designated slot for THIS Android device (0..2), or null if unset. */
+    var localDeviceChannelIndex: Int?
+        get() {
+            val v = prefs.getInt(KEY_LOCAL_DEVICE_CHANNEL, -1)
+            return if (v in 0..2) v else null
+        }
+        set(value) {
+            val stored = if (value != null && value in 0..2) value else -1
+            prefs.edit().putInt(KEY_LOCAL_DEVICE_CHANNEL, stored).apply()
+        }
+
     // --- Group & Host state ---
     var groupSwitchMode: Boolean
-        get() = prefs.getBoolean(KEY_GROUP_SWITCH_MODE, true)
+        get() = prefs.getBoolean(KEY_GROUP_SWITCH_MODE, false)
         set(value) = prefs.edit().putBoolean(KEY_GROUP_SWITCH_MODE, value).apply()
 
     var selectedGroupDeviceIds: Set<String>
@@ -44,17 +69,13 @@ class AppPreferences(context: Context) {
         get() = prefs.getString(KEY_PRIMARY_DEVICE_ID, null)
         set(value) = prefs.edit().putString(KEY_PRIMARY_DEVICE_ID, value).apply()
 
-    var lastActiveHostIndex: Int
-        get() = prefs.getInt(KEY_LAST_HOST_INDEX, 0).coerceIn(0, 2)
-        set(value) = prefs.edit().putInt(KEY_LAST_HOST_INDEX, value.coerceIn(0, 2)).apply()
-
     // --- Button Remapping ---
     var remapEnabled: Boolean
         get() = prefs.getBoolean(KEY_REMAP_ENABLED, true)
         set(value) = prefs.edit().putBoolean(KEY_REMAP_ENABLED, value).apply()
 
     var remapUsesGroupSwitch: Boolean
-        get() = prefs.getBoolean(KEY_REMAP_GROUP_SWITCH, true)
+        get() = prefs.getBoolean(KEY_REMAP_GROUP_SWITCH, false)
         set(value) = prefs.edit().putBoolean(KEY_REMAP_GROUP_SWITCH, value).apply()
 
     fun getButtonAction(keyCode: Int): MappedAction {
@@ -79,7 +100,7 @@ class AppPreferences(context: Context) {
         prefs.edit().putStringSet(KEY_CUSTOM_KEYCODES, updated).apply()
     }
 
-    // --- External BT Keyboard (한무무) Follow Trigger ---
+    // --- External BT Keyboard Follow Trigger ---
     var followKeyboardEnabled: Boolean
         get() = prefs.getBoolean(KEY_FOLLOW_ENABLED, false)
         set(value) = prefs.edit().putBoolean(KEY_FOLLOW_ENABLED, value).apply()
@@ -92,23 +113,31 @@ class AppPreferences(context: Context) {
         get() = prefs.getString(KEY_FOLLOW_KB_NAME, "선택된 키보드 없음") ?: "선택된 키보드 없음"
         set(value) = prefs.edit().putString(KEY_FOLLOW_KB_NAME, value).apply()
 
-    var followTargetHostIndex: Int
-        get() = prefs.getInt(KEY_FOLLOW_TARGET_HOST, 0).coerceIn(0, 2)
-        set(value) = prefs.edit().putInt(KEY_FOLLOW_TARGET_HOST, value.coerceIn(0, 2)).apply()
+    /** Explicit target host channel (0..2) to switch to when watched keyboard disconnects; null if unset. */
+    var followTargetHostIndex: Int?
+        get() {
+            val v = prefs.getInt(KEY_FOLLOW_TARGET_HOST_V2, -1)
+            return if (v in 0..2) v else null
+        }
+        set(value) {
+            val stored = if (value != null && value in 0..2) value else -1
+            prefs.edit().putInt(KEY_FOLLOW_TARGET_HOST_V2, stored).apply()
+        }
 
     var followDebounceMs: Long
         get() = prefs.getLong(KEY_FOLLOW_DEBOUNCE_MS, 1500L).coerceIn(300L, 10000L)
         set(value) = prefs.edit().putLong(KEY_FOLLOW_DEBOUNCE_MS, value.coerceIn(300L, 10000L)).apply()
 
     companion object {
-        val DEFAULT_CHANNEL_NAMES = listOf("회사 PC", "폴드8", "탭 S9 울트라")
+        val DEFAULT_CHANNEL_NAMES = listOf("채널 1", "채널 2", "채널 3")
 
         private const val PREFS_NAME = "logiswitch_prefs"
         private const val KEY_CHANNEL_NAME_PREFIX = "channel_name_"
+        private const val KEY_CONFIRMED_HOST_INDEX = "confirmed_host_index"
+        private const val KEY_LOCAL_DEVICE_CHANNEL = "local_device_channel"
         private const val KEY_GROUP_SWITCH_MODE = "group_switch_mode"
         private const val KEY_SELECTED_GROUP_IDS = "selected_group_ids"
         private const val KEY_PRIMARY_DEVICE_ID = "primary_device_id"
-        private const val KEY_LAST_HOST_INDEX = "last_host_index"
         private const val KEY_REMAP_ENABLED = "remap_enabled"
         private const val KEY_REMAP_GROUP_SWITCH = "remap_group_switch"
         private const val KEY_BUTTON_PREFIX = "btn_map_"
@@ -116,7 +145,7 @@ class AppPreferences(context: Context) {
         private const val KEY_FOLLOW_ENABLED = "follow_enabled"
         private const val KEY_FOLLOW_KB_ADDR = "follow_kb_addr"
         private const val KEY_FOLLOW_KB_NAME = "follow_kb_name"
-        private const val KEY_FOLLOW_TARGET_HOST = "follow_target_host"
+        private const val KEY_FOLLOW_TARGET_HOST_V2 = "follow_target_host_v2"
         private const val KEY_FOLLOW_DEBOUNCE_MS = "follow_debounce_ms"
     }
 }

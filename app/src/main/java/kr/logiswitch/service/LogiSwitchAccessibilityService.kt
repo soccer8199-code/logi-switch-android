@@ -1,10 +1,13 @@
 package kr.logiswitch.service
 
 import android.accessibilityservice.AccessibilityService
+import android.bluetooth.BluetoothDevice
+import android.content.IntentFilter
 import android.os.Build
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.accessibility.AccessibilityEvent
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -29,11 +32,27 @@ class LogiSwitchAccessibilityService : AccessibilityService() {
 
     // Tracks keyCodes whose ACTION_DOWN was consumed so we also consume their ACTION_UP
     private val consumedKeyCodes = ConcurrentHashMap.newKeySet<Int>()
+    private val dynamicAclReceiver = BluetoothFollowReceiver()
+    private var aclReceiverRegistered = false
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         prefs = AppPreferences(this)
         coordinator = SwitchCoordinator(this)
+        if (!aclReceiverRegistered) {
+            runCatching {
+                ContextCompat.registerReceiver(
+                    this,
+                    dynamicAclReceiver,
+                    IntentFilter().apply {
+                        addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
+                        addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
+                    },
+                    ContextCompat.RECEIVER_EXPORTED
+                )
+                aclReceiverRegistered = true
+            }
+        }
         DiagnosticLogBus.setAccessibilityActive(true)
         DiagnosticLogBus.log("A11Y", "LogiSwitch 접근성 서비스 연결됨 (버튼 리매핑 & 키 모니터 활성)")
     }
@@ -48,6 +67,10 @@ class LogiSwitchAccessibilityService : AccessibilityService() {
 
     override fun onDestroy() {
         super.onDestroy()
+        if (aclReceiverRegistered) {
+            runCatching { unregisterReceiver(dynamicAclReceiver) }
+            aclReceiverRegistered = false
+        }
         DiagnosticLogBus.setAccessibilityActive(false)
         serviceScope.cancel()
         DiagnosticLogBus.log("A11Y", "접근성 서비스 종료됨")

@@ -419,7 +419,8 @@ class BleHidppTransport private constructor(
             }
 
             var vendorHidppChar: BluetoothGattCharacteristic? = null
-            var hogpHidppChar: BluetoothGattCharacteristic? = null
+            var hogpHidppTxChar: BluetoothGattCharacteristic? = null
+            var hogpHidppRxChar: BluetoothGattCharacteristic? = null
             var hasHogpService = false
 
             for (svc in gatt.services) {
@@ -434,7 +435,12 @@ class BleHidppTransport private constructor(
                     val propsStr = BleUuidCatalog.describeProperties(ch.properties)
                     var refSummary = ""
                     val refDesc = ch.getDescriptor(BleUuidCatalog.DESC_REPORT_REF)
-                    if (refDesc != null && dumpAllServices) {
+                    // Always inspect ReportRef on HOGP HID Report characteristics so Report ID 0x11/0x10 is matched accurately
+                    val shouldReadRef = refDesc != null && (
+                        dumpAllServices ||
+                            (svc.uuid == BleUuidCatalog.SERVICE_HID && ch.uuid == BleUuidCatalog.CHAR_HID_REPORT)
+                        )
+                    if (shouldReadRef && refDesc != null) {
                         val refVal = cb.readDescriptorBlocking(gatt, refDesc, 600L)
                         if (refVal != null && refVal.size >= 2) {
                             val reportId = refVal[0].toInt() and 0xFF
@@ -442,10 +448,16 @@ class BleHidppTransport private constructor(
                             refSummary = " [ReportRef id=0x%02X, type=%d]".format(reportId, reportType)
                             if (svc.uuid == BleUuidCatalog.SERVICE_HID &&
                                 ch.uuid == BleUuidCatalog.CHAR_HID_REPORT &&
-                                (reportId == 0x11 || reportId == 0x10) &&
-                                ((ch.properties and (BluetoothGattCharacteristic.PROPERTY_WRITE or BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE)) != 0)
+                                (reportId == 0x11 || reportId == 0x10)
                             ) {
-                                hogpHidppChar = ch
+                                val writable = (ch.properties and (BluetoothGattCharacteristic.PROPERTY_WRITE or BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE)) != 0
+                                val notifiable = (ch.properties and (BluetoothGattCharacteristic.PROPERTY_NOTIFY or BluetoothGattCharacteristic.PROPERTY_INDICATE)) != 0
+                                if (writable && (reportType == 2 || hogpHidppTxChar == null)) {
+                                    hogpHidppTxChar = ch
+                                }
+                                if (notifiable && (reportType == 1 || hogpHidppRxChar == null)) {
+                                    hogpHidppRxChar = ch
+                                }
                             }
                         }
                     }
@@ -464,43 +476,48 @@ class BleHidppTransport private constructor(
                         vendorHidppChar = ch
                     } else if (svc.uuid == BleUuidCatalog.SERVICE_HID &&
                         ch.uuid == BleUuidCatalog.CHAR_HID_REPORT &&
-                        hogpHidppChar == null &&
+                        hogpHidppTxChar == null &&
                         ((ch.properties and (BluetoothGattCharacteristic.PROPERTY_WRITE or BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE)) != 0)
                     ) {
-                        hogpHidppChar = ch
+                        hogpHidppTxChar = ch
                     }
                 }
             }
 
-            val chosen = vendorHidppChar ?: hogpHidppChar
+            val chosen = vendorHidppChar ?: hogpHidppTxChar
             if (chosen == null) {
+                val exposedCount = gatt.services.size
                 val diagnosis = buildString {
-                    append("HID++ 2.0 송수신 가능한 Characteristic을 찾지 못했습니다. ")
                     if (!hasHogpService) {
-                        append("원인: 안드로이드 OS 보안 정책이 서드파티 앱에서 HOGP(0x1812) 서비스를 숨겼으며, ")
+                        append("안드로이드 OS가 Bluetooth 직결에서 HID++(HOGP 0x1812) 접근을 차단했고(노출 서비스 ${exposedCount}개), ")
                         append("Logitech Vendor HID++(00010000-...) 서비스도 노출되지 않았습니다. ")
-                        append("해결책: USB-C Logi Bolt 수신기(Transport B)를 연결하면 비루팅으로 100% 제어 가능합니다.")
+                        append("비루팅 Bluetooth 직결 전환은 불가합니다. USB-C Logi Bolt 수신기를 연결하거나 마우스 바닥 Easy-Switch 물리 버튼으로 전환해 주세요.")
                     } else {
-                        append("HOGP(0x1812)는 보이나 쓰기 가능한 HID++ Report(0x2A4D) 특성이 차단되었습니다.")
+                        append("HOGP(0x1812)는 감지되었으나 쓰기 가능한 HID++ Report(0x2A4D) 특성이 OS에서 차단되었습니다. ")
+                        append("USB-C Logi Bolt 수신기 연결 또는 물리 Easy-Switch 버튼 전환이 필요합니다.")
                     }
                 }
                 DiagnosticLogBus.log("BLE-DIAG", diagnosis)
                 gatt.close()
-                return Result.failure(IllegalStateException(diagnosis))
+                return Result.failure(BleHidppBlockedException(diagnosis))
             }
 
             val isVendor = (chosen == vendorHidppChar)
+            val notifyChar = if (isVendor) chosen else (hogpHidppRxChar ?: chosen)
             DiagnosticLogBus.log(
                 "BLE-DIAG",
-                "선택된 HID++ 특성: ${chosen.uuid} (${if (isVendor) "Logitech Vendor HID++" else "HOGP Report 0x2A4D"})"
+                "선택된 HID++ 특성: tx=${chosen.uuid}, rx=${notifyChar.uuid} (${if (isVendor) "Logitech Vendor HID++" else "HOGP Report 0x2A4D"})"
             )
-            cb.enableNotificationsBlocking(gatt, chosen, 1000L)
+            cb.enableNotificationsBlocking(gatt, notifyChar, 1000L)
+            if (notifyChar != chosen) {
+                cb.enableNotificationsBlocking(gatt, chosen, 600L)
+            }
 
             return Result.success(
                 BleHidppTransport(
                     gatt = gatt,
                     txChar = chosen,
-                    stripReportId = !isVendor, // Vendor HID++ accepts full/20B or 19B; HOGP ReportRef implies ReportID
+                    stripReportId = !isVendor,
                     callback = cb,
                     transportName = "BLE($label)"
                 )
@@ -567,3 +584,9 @@ class BleHidppTransport private constructor(
         }
     }
 }
+
+/**
+ * Thrown when Android OS hides HOGP (0x1812) and the device exposes no Logitech Vendor HID++ service,
+ * making non-rooted direct BLE HID++ host switching impossible on this device/OS.
+ */
+class BleHidppBlockedException(message: String) : IllegalStateException(message)
