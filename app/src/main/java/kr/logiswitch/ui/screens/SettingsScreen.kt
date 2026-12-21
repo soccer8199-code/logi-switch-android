@@ -72,6 +72,7 @@ fun SettingsScreen(
     otherPairedBluetooth: List<LogiDeviceEntry>,
     diagnosticLogs: List<String>,
     inputEvents: List<InputEventEntry>,
+    lastCrashSummary: String?,
     bleDiagRunning: Boolean,
     onCheckUpdate: () -> Unit,
     onInstallUpdate: (ReleaseInfo) -> Unit,
@@ -342,6 +343,31 @@ fun SettingsScreen(
                 AnimatedVisibility(visible = diagnosticsExpanded) {
                     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         HorizontalDivider(color = LogiColors.Border)
+
+                        if (!lastCrashSummary.isNullOrBlank()) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(LogiColors.Coral.copy(alpha = 0.12f))
+                                    .border(1.dp, LogiColors.Coral.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
+                                    .padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = "직전 비정상 종료 복구 기록",
+                                    color = LogiColors.Coral,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = lastCrashSummary,
+                                    color = LogiColors.TextSecondary,
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace
+                                )
+                            }
+                        }
 
                         // Action buttons
                         Row(

@@ -94,6 +94,31 @@ class SwitchCoordinator(private val context: Context) {
         targetHostIndex: Int,
         useGroup: Boolean = prefs.groupSwitchMode
     ): SwitchAttemptOutcome {
+        return try {
+            executeSwitchToHostInternal(targetHostIndex, useGroup)
+        } catch (t: Throwable) {
+            val channelName = runCatching { prefs.getChannelName(targetHostIndex) }.getOrDefault("채널 ${targetHostIndex + 1}")
+            val errLine = "[STEP-ERR] 전환 처리 중 예기치 않은 예외(${t.javaClass.simpleName}): ${t.message}"
+            DiagnosticLogBus.log("SWITCH", errLine)
+            DiagnosticLogBus.setLastSwitchTrace(errLine)
+            val fb = SwitchExecutionFeedback(
+                succeeded = false,
+                blockedByAndroidOs = false,
+                title = "${targetHostIndex + 1}번 ($channelName) 전환 오류 · 내부 예외",
+                detail = "${t.javaClass.simpleName}: ${t.message ?: "알 수 없는 오류"}",
+                failureStage = "전환 실행 예외",
+                nextAction = "앱이 종료되지 않고 기록을 보존했습니다. 진단 결과를 복사해 공유해 주세요.",
+                bleAttempted = true
+            )
+            DiagnosticLogBus.setLastSwitchSummary(fb.title)
+            SwitchAttemptOutcome(GroupSwitchReport(targetHostIndex, emptyList()), fb, HidppControlCapability.UNKNOWN)
+        }
+    }
+
+    private fun executeSwitchToHostInternal(
+        targetHostIndex: Int,
+        useGroup: Boolean
+    ): SwitchAttemptOutcome {
         val traceLines = mutableListOf<String>()
         fun recordStep(step: String, msg: String) {
             val line = "[$step] $msg"

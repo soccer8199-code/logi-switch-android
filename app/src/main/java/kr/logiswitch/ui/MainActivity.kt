@@ -193,6 +193,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
         super.onCreate(savedInstanceState)
 
         DiagnosticLogBus.init(this)
+        DiagnosticLogBus.installCrashHandler(this, "v${BuildConfig.VERSION_NAME}(${BuildConfig.VERSION_CODE})")
         prefs = AppPreferences(this)
         coordinator = SwitchCoordinator(this)
         inputManager = getSystemService(Context.INPUT_SERVICE) as InputManager
@@ -258,7 +259,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
     override fun onInputDeviceChanged(deviceId: Int) = refreshDevicesAsync()
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (!checkAccessibilityEnabled()) {
+        if (!checkAccessibilityEnabled() && !kr.logiswitch.service.KeyRemapRouter.isPrintableTextKey(event.keyCode)) {
             val devName = event.device?.name ?: "InApp"
             DiagnosticLogBus.recordInput(
                 kind = "KEY",
@@ -274,6 +275,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
     private fun MainAppScaffold() {
         val logs by DiagnosticLogBus.logs.collectAsState()
         val inputEvents by DiagnosticLogBus.inputEvents.collectAsState()
+        val lastCrash by DiagnosticLogBus.lastCrashSummary.collectAsState()
         val a11yLive by DiagnosticLogBus.accessibilityActive.collectAsState()
         val a11yActive = isAccessibilityEnabled || a11yLive
 
@@ -391,6 +393,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                     otherPairedBluetooth = snapshot.otherPairedBluetooth,
                     diagnosticLogs = logs,
                     inputEvents = inputEvents,
+                    lastCrashSummary = lastCrash,
                     bleDiagRunning = bleDiagRunning,
                     onCheckUpdate = { checkForUpdates(silent = false) },
                     onInstallUpdate = { release -> downloadAndInstallUpdate(release) },
@@ -449,13 +452,22 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                     showBleDiagDialog = false
                     val addr = chosen.bleAddress ?: return@BluetoothDevicePickerDialog
                     bleDiagRunning = true
+                    DiagnosticLogBus.log("BLE-DIAG", "UI에서 BLE GATT 진단 요청됨: ${chosen.displayName}")
                     Toast.makeText(this, "${chosen.displayName} BLE 진단 시작...", Toast.LENGTH_SHORT).show()
                     lifecycleScope.launch {
-                        withContext(Dispatchers.IO) {
-                            BleHidppTransport.runFullDiagnostic(this@MainActivity, addr)
+                        val summary = try {
+                            withContext(Dispatchers.IO) {
+                                BleHidppTransport.runFullDiagnostic(this@MainActivity, addr)
+                            }
+                        } catch (t: Throwable) {
+                            val err = "BLE 진단 실행 중 예외(${t.javaClass.simpleName}): ${t.message}"
+                            DiagnosticLogBus.log("BLE-DIAG", err)
+                            err
+                        } finally {
+                            bleDiagRunning = false
                         }
-                        bleDiagRunning = false
                         Toast.makeText(this@MainActivity, "BLE 진단 완료 — 진단 결과 복사가 가능합니다", Toast.LENGTH_SHORT).show()
+                        DiagnosticLogBus.log("BLE-DIAG", "UI 진단 요약: ${summary.lineSequence().firstOrNull().orEmpty()}")
                     }
                 },
                 onDismiss = { showBleDiagDialog = false }
@@ -652,13 +664,17 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
 
     private fun refreshDevicesAsync() {
         lifecycleScope.launch {
-            val snap = withContext(Dispatchers.IO) {
-                coordinator.refreshSnapshot()
-            }
-            snapshot = snap
-            val fastCap = coordinator.detectFastCapability(snap)
-            if (fastCap == HidppControlCapability.AVAILABLE_USB) {
-                hidppCapability = HidppControlCapability.AVAILABLE_USB
+            runCatching {
+                val snap = withContext(Dispatchers.IO) {
+                    coordinator.refreshSnapshot()
+                }
+                snapshot = snap
+                val fastCap = coordinator.detectFastCapability(snap)
+                if (fastCap == HidppControlCapability.AVAILABLE_USB) {
+                    hidppCapability = HidppControlCapability.AVAILABLE_USB
+                }
+            }.onFailure { t ->
+                DiagnosticLogBus.log("SCAN", "기기 새로고침 예외(${t.javaClass.simpleName}): ${t.message}")
             }
         }
     }
@@ -666,6 +682,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
     private fun triggerHostSwitch(hostIndex: Int) {
         switchingHostIndex = hostIndex
         val alias = channelNames.getOrElse(hostIndex) { "채널 ${hostIndex + 1}" }
+        DiagnosticLogBus.log("UI", "채널 ${hostIndex + 1}번($alias) 버튼 탭됨")
         lastSwitchFeedback = SwitchExecutionFeedback(
             succeeded = false,
             blockedByAndroidOs = false,
@@ -673,21 +690,35 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
             detail = "HID++ 2.0 CHANGE_HOST(0x1814) 명령을 전송하고 있습니다."
         )
         lifecycleScope.launch {
-            val outcome = withContext(Dispatchers.IO) {
-                coordinator.switchToHostDetailed(hostIndex, prefs.groupSwitchMode)
-            }
-            switchingHostIndex = null
-            lastSwitchFeedback = outcome.feedback
-            hidppCapability = outcome.detectedCapability
-            if (outcome.report.successCount > 0) {
-                confirmedHostIndex = hostIndex
-            }
-            if (outcome.detectedCapability == HidppControlCapability.BLOCKED_BY_ANDROID_BLE) {
-                // Auto-disable follow mode when OS blocks BLE HID++ so it never misleads the user
-                if (prefs.followKeyboardEnabled) {
-                    prefs.followKeyboardEnabled = false
-                    followKeyboardEnabled = false
+            try {
+                val outcome = withContext(Dispatchers.IO) {
+                    coordinator.switchToHostDetailed(hostIndex, prefs.groupSwitchMode)
                 }
+                lastSwitchFeedback = outcome.feedback
+                hidppCapability = outcome.detectedCapability
+                if (outcome.report.successCount > 0) {
+                    confirmedHostIndex = hostIndex
+                }
+                if (outcome.detectedCapability == HidppControlCapability.BLOCKED_BY_ANDROID_BLE) {
+                    if (prefs.followKeyboardEnabled) {
+                        prefs.followKeyboardEnabled = false
+                        followKeyboardEnabled = false
+                    }
+                }
+            } catch (t: Throwable) {
+                val msg = "전환 실행 중 예기치 않은 오류(${t.javaClass.simpleName}): ${t.message}"
+                DiagnosticLogBus.log("SWITCH", msg)
+                lastSwitchFeedback = SwitchExecutionFeedback(
+                    succeeded = false,
+                    blockedByAndroidOs = false,
+                    title = "${hostIndex + 1}번 ($alias) 전환 예외",
+                    detail = msg,
+                    failureStage = "전환 실행",
+                    nextAction = "진단 결과를 복사해 공유해 주세요.",
+                    bleAttempted = true
+                )
+            } finally {
+                switchingHostIndex = null
             }
             refreshDevicesAsync()
         }
@@ -827,6 +858,12 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
             appendLine("연결된 외부 기기: ${snapshot.connectedPeripherals.joinToString { "${it.displayName}(${it.transportKind.shortBadge})" }.ifEmpty { "없음" }}")
             appendLine("커버/내장 입력장치: ${snapshot.coverAndTouchpadDevices.joinToString { it.displayName }.ifEmpty { "없음" }}")
             appendLine("대기 중 기기: ${snapshot.disconnectedPeripherals.joinToString { it.displayName }.ifEmpty { "없음" }}")
+            val crash = DiagnosticLogBus.lastCrashSummary.value
+            if (!crash.isNullOrBlank()) {
+                appendLine()
+                appendLine("--- 직전 비정상 종료 복구 기록 ---")
+                appendLine(crash)
+            }
             val trace = DiagnosticLogBus.lastSwitchTrace.value
             if (!trace.isNullOrBlank()) {
                 appendLine()
