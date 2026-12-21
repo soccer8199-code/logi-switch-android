@@ -106,6 +106,16 @@ class LogiSwitchAccessibilityService : AccessibilityService() {
             }
         }
         DiagnosticLogBus.setAccessibilityActive(true)
+        kr.logiswitch.transport.HidppLiveButtonManager.systemActionHandler = { act -> executeGlobalAction(act) }
+        // Auto-start live 0x1B04 BLE listener in background when AccessibilityService connects
+        serviceScope.launch {
+            runCatching {
+                val snap = coordinator.refreshSnapshot()
+                val logiAddr = snap.connectedPeripherals
+                    .firstOrNull { it.isLogitech && !it.bleAddress.isNullOrBlank() }?.bleAddress
+                kr.logiswitch.transport.HidppLiveButtonManager.syncIfNeeded(this@LogiSwitchAccessibilityService, logiAddr)
+            }
+        }
         DiagnosticLogBus.log("A11Y", "LogiSwitch 접근성 서비스 연결됨 (버튼 리매핑 활성)")
     }
 
@@ -124,6 +134,7 @@ class LogiSwitchAccessibilityService : AccessibilityService() {
             aclReceiverRegistered = false
         }
         DiagnosticLogBus.setAccessibilityActive(false)
+        kr.logiswitch.transport.HidppLiveButtonManager.systemActionHandler = null
         serviceScope.cancel()
         DiagnosticLogBus.log("A11Y", "접근성 서비스 종료됨")
     }

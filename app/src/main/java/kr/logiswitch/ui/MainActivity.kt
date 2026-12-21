@@ -311,6 +311,8 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
         val lastCrash by DiagnosticLogBus.lastCrashSummary.collectAsState()
         val a11yLive by DiagnosticLogBus.accessibilityActive.collectAsState()
         val hidppLiveConnected by HidppLiveButtonManager.liveConnected.collectAsState()
+        val activeDivertedCids by HidppLiveButtonManager.activeDivertedCids.collectAsState()
+        val discoveredControls by HidppLiveButtonManager.discoveredControls.collectAsState()
         val a11yActive = isAccessibilityEnabled || a11yLive
 
         Scaffold(
@@ -403,6 +405,8 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                     isAccessibilityEnabled = a11yActive,
                     isCapturingKey = isCapturingKey,
                     hidppLiveConnected = hidppLiveConnected,
+                    activeDivertedCids = activeDivertedCids,
+                    discoveredControls = discoveredControls,
                     channelNames = channelNames,
                     buttonActions = buttonActions,
                     cidActions = cidActions,
@@ -418,6 +422,15 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                         }
                     },
                     onOpenAccessibilitySettings = { openAccessibilitySettings() },
+                    onSyncHidppNow = {
+                        val addr = findConnectedLogiBleAddress()
+                        if (addr != null) {
+                            Toast.makeText(this, "HID++ 버튼 리스너 연결 및 적용 중...", Toast.LENGTH_SHORT).show()
+                            HidppLiveButtonManager.syncIfNeeded(this, addr, forceConnect = true)
+                        } else {
+                            Toast.makeText(this, "연결된 로지텍 Bluetooth 마우스가 없습니다", Toast.LENGTH_SHORT).show()
+                        }
+                    },
                     onSelectButtonAction = { keyCode, cid, action ->
                         if (keyCode > 0) {
                             prefs.setButtonAction(keyCode, action)
@@ -687,6 +700,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
     // Actions & Helpers
     // -------------------------------------------------------------------------
     private fun loadPrefsToState() {
+        prefs.bridgeLegacyKeyMappingsToCids()
         channelNames = prefs.getAllChannelNames()
         confirmedHostIndex = prefs.confirmedHostIndex
         localDeviceChannelIndex = prefs.localDeviceChannelIndex
@@ -742,6 +756,12 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                 val fastCap = coordinator.detectFastCapability(snap)
                 if (fastCap == HidppControlCapability.AVAILABLE_USB) {
                     hidppCapability = HidppControlCapability.AVAILABLE_USB
+                }
+                // Automatically start/sync live 0x1B04 BLE button listener when a Logitech BLE mouse is connected
+                val logiBleAddr = snap.connectedPeripherals
+                    .firstOrNull { it.isLogitech && !it.bleAddress.isNullOrBlank() }?.bleAddress
+                if (logiBleAddr != null) {
+                    HidppLiveButtonManager.syncIfNeeded(this@MainActivity, logiBleAddr)
                 }
             }.onFailure { t ->
                 DiagnosticLogBus.log("SCAN", "기기 새로고침 예외(${t.javaClass.simpleName}): ${t.message}")
@@ -814,7 +834,8 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                         DiagnosticLogBus.onNextKeyCaptured = null
                         prefs.addKnownCid(cid)
                         reloadButtonActions()
-                        Toast.makeText(this, "HID++ 버튼 감지됨: 0x%04X".format(cid), Toast.LENGTH_SHORT).show()
+                        val cidLabel = kr.logiswitch.engine.ReprogControlInfo.describeCidKo(cid)
+                        Toast.makeText(this, "감지됨: $cidLabel (CID 0x%04X)".format(cid), Toast.LENGTH_LONG).show()
                     }
                 }
             }

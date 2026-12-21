@@ -79,8 +79,8 @@ object DiagnosticLogBus {
                     val rawLines = traceFile.readLines(Charsets.UTF_8).filter { it.isNotBlank() }
                     val fileVersion = rawLines.firstOrNull()?.takeIf { it.startsWith(VERSION_HEADER_PREFIX) }
                         ?.removePrefix(VERSION_HEADER_PREFIX)
-                    if (appVersionLabel.isNotBlank() && fileVersion != null && fileVersion != appVersionLabel) {
-                        // Archive old-version routine trace so copied logs stay clean for the new version
+                    if (appVersionLabel.isNotBlank() && fileVersion != appVersionLabel) {
+                        // Archive any headerless (pre-v0.3.5) or older-version routine trace so copied logs stay clean
                         val archive = File(dir, "logiswitch_trace_prev.log")
                         runCatching { traceFile.copyTo(archive, overwrite = true) }
                         traceFile.delete()

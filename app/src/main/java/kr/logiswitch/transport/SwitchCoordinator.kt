@@ -248,6 +248,24 @@ class SwitchCoordinator(private val context: Context) {
                     for ((idx, candidate) in bleCandidates.withIndex()) {
                         val addr = candidate.bleAddress ?: continue
                         val candTag = "후보 ${idx + 1}/${bleCandidates.size}"
+
+                        // Reuse already-open verified 18B live GATT session first to avoid competing connectGatt()
+                        val liveOutcome = HidppLiveButtonManager.trySwitchOnLiveSession(targetHostIndex, addr)
+                        if (liveOutcome != null) {
+                            when (liveOutcome) {
+                                is HostSwitchOutcome.Switched -> {
+                                    usedBleSuccess = true
+                                    recordStep("STEP 4 · HID++", "[$candTag] 라이브 BLE 세션 전환 성공: ${liveOutcome.detail}")
+                                    attemptResult = DeviceSwitchResult(candidate.id, candidate.displayName, targetHostIndex, true, liveOutcome.ackReceived, liveOutcome.detail, System.currentTimeMillis() - started)
+                                    break
+                                }
+                                is HostSwitchOutcome.Failed -> {
+                                    recordStep("STEP 4 · HID++", "[$candTag] 라이브 세션 실패(${liveOutcome.reason}) → 새 GATT 세션으로 재시도")
+                                    HidppLiveButtonManager.closeSession()
+                                }
+                            }
+                        }
+
                         recordStep("STEP 3 · BLE", "${candidate.displayName} [$candTag] GATT 연결 및 서비스 탐색 시작")
 
                         val openRes = BleHidppTransport.connectAndOpen(context, addr, dumpAllServices = false)

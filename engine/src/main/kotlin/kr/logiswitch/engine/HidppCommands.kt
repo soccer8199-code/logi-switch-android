@@ -151,9 +151,11 @@ object HidppCommands {
 
     fun parseHostsInfoFeatureInfo(response: HidppPacket): HostsInfoSummary {
         val p = response.payload
+        // HID++ 2.0 0x1815 getFeatureInfo (fn 0):
+        // param[0] = capabilityFlags, param[1] = reserved/maxHostInfo, param[2] = numHosts, param[3] = currentHost (0-based)
         val capabilityFlags = if (p.isNotEmpty()) p[0].toInt() and 0xFF else 0
-        val numHosts = if (p.size > 1) p[1].toInt() and 0xFF else 0
-        val currentHost = if (p.size > 2) p[2].toInt() and 0xFF else 0
+        val numHosts = if (p.size > 2) p[2].toInt() and 0xFF else 0
+        val currentHost = if (p.size > 3) p[3].toInt() and 0xFF else 0
         return HostsInfoSummary(
             capabilityFlags = capabilityFlags,
             hostCount = numHosts,
@@ -328,11 +330,26 @@ data class ReprogControlInfo(
         const val CID_MIDDLE_CLICK = 0x0052
         const val CID_BACK = 0x0053
         const val CID_FORWARD = 0x0056
-        const val CID_GESTURE_THUMB = 0x00C3
+        const val CID_GESTURE_BUTTON = 0x00C3
         const val CID_SMART_SHIFT = 0x00C4
+        const val CID_THUMB_HAPTIC_PANEL = 0x01A0
+        const val CID_AUX_SPECIAL = 0x00D7
 
         fun isProtectedPrimaryClick(cid: Int): Boolean =
             cid == CID_LEFT_CLICK || cid == CID_RIGHT_CLICK
+
+        fun describeCidKo(cid: Int): String = when (cid) {
+            CID_LEFT_CLICK -> "좌클릭"
+            CID_RIGHT_CLICK -> "우클릭"
+            CID_MIDDLE_CLICK -> "가운데 휠 클릭"
+            CID_BACK -> "사이드 뒤 버튼"
+            CID_FORWARD -> "사이드 앞 버튼"
+            CID_GESTURE_BUTTON -> "제스처 버튼 (앞·뒤 키 위)"
+            CID_SMART_SHIFT -> "휠 모드 전환 (SmartShift)"
+            CID_THUMB_HAPTIC_PANEL -> "엄지 햅틱 패널 (Actions Ring)"
+            CID_AUX_SPECIAL -> "보조 특수 버튼"
+            else -> "HID++ 버튼"
+        }
     }
 }
 

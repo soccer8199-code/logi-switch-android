@@ -90,9 +90,9 @@ class Ble18ByteAndReprogControlsTest {
                         HidppPacket.long(0xFF, 0x00, 0, byteArrayOf(idx.toByte(), 0x00, 0x01), sw).toBytesBle18()
                     }
 
-                    // HOSTS_INFO (0x0B, func=0) -> 3 hosts, currently host index 2 (Channel 3)
+                    // HOSTS_INFO (0x0B, func=0) -> exact real Tab S9 Ultra payload: 13 08 03 02 (3 hosts, current host idx 2 = Channel 3)
                     feat == 0x0B && func == 0 -> HidppPacket.long(
-                        0xFF, 0x0B, 0, byteArrayOf(0x03, 0x03, 0x02), sw
+                        0xFF, 0x0B, 0, byteArrayOf(0x13, 0x08, 0x03, 0x02), sw
                     ).toBytesBle18()
 
                     // REPROG_CONTROLS_V4 getCount (0x0C, func=0) -> 3 controls
@@ -105,8 +105,8 @@ class Ble18ByteAndReprogControlsTest {
                         val idx = wire18[2].toInt() and 0xFF
                         val cid = when (idx) {
                             0 -> ReprogControlInfo.CID_LEFT_CLICK // 0x0050 (must NEVER be diverted!)
-                            1 -> ReprogControlInfo.CID_GESTURE_THUMB // 0x00C3
-                            else -> ReprogControlInfo.CID_SMART_SHIFT // 0x00C4 (top gesture)
+                            1 -> ReprogControlInfo.CID_GESTURE_BUTTON // 0x00C3
+                            else -> ReprogControlInfo.CID_THUMB_HAPTIC_PANEL // 0x01A0 (MX Master 4 Thumb Haptic/Actions Ring!)
                         }
                         HidppPacket.long(
                             0xFF, 0x0C, 1,

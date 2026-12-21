@@ -134,39 +134,47 @@ data class RemappableButtonSpec(
 )
 
 object DefaultRemappableButtons {
-    // MX Master 4 physical layout: dedicated Gesture button above Forward/Back + Haptic Actions Ring on thumb rest
-    const val VIRTUAL_KEYCODE_TOP_GESTURE = -1001 // Represented via HID++ 0x1B04 CID on MX Master 4
+    // Verified real MX Master 4 0x1B04 CIDs (Tab S9 Ultra live dump):
+    // 0x0052=Middle, 0x0053=Back, 0x0056=Forward, 0x00C3=Top Gesture, 0x00C4=SmartShift, 0x01A0=Thumb Haptic/Actions Ring
+    const val VIRTUAL_KEYCODE_TOP_GESTURE = -1001
+    const val VIRTUAL_KEYCODE_SMART_SHIFT = -1002
 
     val primaryMouseButtons: List<RemappableButtonSpec> = listOf(
         RemappableButtonSpec(
             keyCode = VIRTUAL_KEYCODE_TOP_GESTURE,
             labelKo = "제스처 버튼 (앞·뒤 키 위)",
-            hint = "MX Master 4 좌측 상단 제스처 키 · HID++ 직접 감지",
-            hidppCid = 0x00C4 // Default fallback CID; dynamically matched when 0x1B04 is queried
+            hint = "MX Master 4 좌측 제스처 키 · HID++ 0x00C3",
+            hidppCid = 0x00C3
         ),
         RemappableButtonSpec(
             keyCode = KeyEvent.KEYCODE_FORWARD,
             labelKo = "사이드 앞 버튼",
-            hint = "마우스 왼쪽 앞 버튼 · HID++ / Android 키",
+            hint = "마우스 왼쪽 앞 버튼 · HID++ 0x0056",
             hidppCid = 0x0056
         ),
         RemappableButtonSpec(
             keyCode = KeyEvent.KEYCODE_BACK,
             labelKo = "사이드 뒤 버튼",
-            hint = "마우스 왼쪽 뒤 버튼 · HID++ / Android 키",
+            hint = "마우스 왼쪽 뒤 버튼 · HID++ 0x0053",
             hidppCid = 0x0053
         ),
         RemappableButtonSpec(
             keyCode = KeyEvent.KEYCODE_BUTTON_THUMBL,
-            labelKo = "엄지 패널 (Actions Ring)",
-            hint = "엄지 받침대 햅틱/제스처 패널 · HID++ 직접 감지",
-            hidppCid = 0x00C3
+            labelKo = "엄지 햅틱 패널 (Actions Ring)",
+            hint = "MX Master 4 엄지 받침대 · HID++ 0x01A0",
+            hidppCid = 0x01A0
         ),
         RemappableButtonSpec(
             keyCode = KeyEvent.KEYCODE_BUTTON_3,
             labelKo = "가운데 휠 클릭",
-            hint = "스크롤 휠 버튼 클릭 · HID++ / Android 키",
+            hint = "스크롤 휠 버튼 클릭 · HID++ 0x0052",
             hidppCid = 0x0052
+        ),
+        RemappableButtonSpec(
+            keyCode = VIRTUAL_KEYCODE_SMART_SHIFT,
+            labelKo = "휠 모드 전환 (SmartShift)",
+            hint = "휠 아래 모드 전환 버튼 · HID++ 0x00C4",
+            hidppCid = 0x00C4
         )
     )
 

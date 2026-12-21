@@ -49,6 +49,7 @@ import androidx.compose.ui.unit.sp
 import kr.logiswitch.data.DefaultRemappableButtons
 import kr.logiswitch.data.MappedAction
 import kr.logiswitch.data.RemappableButtonSpec
+import kr.logiswitch.engine.ReprogControlInfo
 import kr.logiswitch.ui.components.InteractiveMxMasterDiagram
 import kr.logiswitch.ui.theme.LogiColors
 
@@ -59,6 +60,8 @@ fun ButtonsScreen(
     isAccessibilityEnabled: Boolean,
     isCapturingKey: Boolean,
     hidppLiveConnected: Boolean,
+    activeDivertedCids: Set<Int>,
+    discoveredControls: List<ReprogControlInfo>,
     channelNames: List<String>,
     buttonActions: Map<Int, MappedAction>,
     cidActions: Map<Int, MappedAction>,
@@ -66,6 +69,7 @@ fun ButtonsScreen(
     knownCids: Set<Int>,
     onToggleRemapEnabled: (Boolean) -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
+    onSyncHidppNow: () -> Unit,
     onSelectButtonAction: (keyCode: Int, hidppCid: Int?, action: MappedAction) -> Unit,
     onSelectCidAction: (cid: Int, action: MappedAction) -> Unit,
     onStartCaptureKey: () -> Unit,
@@ -91,8 +95,11 @@ fun ButtonsScreen(
             }
     }
 
-    val customCids = remember(knownCids) {
-        knownCids.filter { !primaryCids.contains(it) }.sorted()
+    val discoveredDivertableCids = remember(discoveredControls) {
+        discoveredControls.filter { it.isDivertable && !it.isProtectedPrimaryClick }.map { it.cid }.toSet()
+    }
+    val customCids = remember(knownCids, discoveredDivertableCids) {
+        (knownCids + discoveredDivertableCids).filter { !primaryCids.contains(it) }.sorted()
     }
 
     // Merge primary keyCode & CID actions for the diagram badges
@@ -187,8 +194,10 @@ fun ButtonsScreen(
             )
         }
 
-        // Primary Mouse Buttons List
+        // Primary Mouse Buttons List + Honest Live HID++ Execution Status
         item {
+            val hasAnyMappedCid = cidActions.values.any { it != MappedAction.NONE }
+            val readyCount = activeDivertedCids.size
             Row(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
                 verticalAlignment = Alignment.CenterVertically
@@ -200,11 +209,32 @@ fun ButtonsScreen(
                     fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.weight(1f)
                 )
-                Text(
-                    text = if (hidppLiveConnected) "● HID++ 직접 감지 활성" else "HID++ 대기 · Android 키",
-                    color = if (hidppLiveConnected) LogiColors.Mint else LogiColors.TextMuted,
-                    fontSize = 11.sp
-                )
+                when {
+                    hidppLiveConnected && readyCount > 0 -> {
+                        Text(
+                            text = "● 실행 준비 완료 (HID++ ${readyCount}개 활성)",
+                            color = LogiColors.Mint,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    hasAnyMappedCid -> {
+                        Text(
+                            text = "○ 매핑됨(연결 대기) · 지금 적용",
+                            color = LogiColors.Amber,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.clickable(onClick = onSyncHidppNow)
+                        )
+                    }
+                    else -> {
+                        Text(
+                            text = "HID++ 대기 · Android 키",
+                            color = LogiColors.TextMuted,
+                            fontSize = 11.sp
+                        )
+                    }
+                }
             }
         }
 
@@ -212,9 +242,15 @@ fun ButtonsScreen(
             val currentAction = spec.hidppCid?.let { cidActions[it] }?.takeIf { it != MappedAction.NONE }
                 ?: buttonActions[spec.keyCode]
                 ?: MappedAction.NONE
+            val isDivertLive = spec.hidppCid != null && activeDivertedCids.contains(spec.hidppCid)
+            val statusHint = when {
+                currentAction != MappedAction.NONE && isDivertLive -> "● 실행 준비 완료 (HID++ 0x%04X 활성)".format(spec.hidppCid)
+                currentAction != MappedAction.NONE && spec.hidppCid != null -> "○ 매핑됨 (HID++ 0x%04X 연결 대기)".format(spec.hidppCid)
+                else -> spec.hint
+            }
             ButtonMappingRow(
                 title = spec.labelKo,
-                subtitle = spec.hint,
+                subtitle = statusHint,
                 actionLabel = currentAction.labelWithChannels(channelNames),
                 isCustomized = currentAction != MappedAction.NONE,
                 onClick = { editingTarget = Triple(spec.labelKo, spec.keyCode, spec.hidppCid) }
@@ -234,7 +270,7 @@ fun ButtonsScreen(
             }
             items(customCids, key = { "cid_$it" }) { cid ->
                 val currentAction = cidActions[cid] ?: MappedAction.NONE
-                val title = "HID++ 버튼 (0x%04X)".format(cid)
+                val title = "${ReprogControlInfo.describeCidKo(cid)} (0x%04X)".format(cid)
                 ButtonMappingRow(
                     title = title,
                     subtitle = "HID++ 직접 감지 (0x1B04 divert)",

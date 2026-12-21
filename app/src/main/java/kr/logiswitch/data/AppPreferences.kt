@@ -140,6 +140,25 @@ class AppPreferences(context: Context) {
         return result
     }
 
+    /**
+     * Bridges legacy Android keyCode preset mappings (e.g., KEYCODE_FORWARD -> host_cycle from v0.3.0..v0.3.4)
+     * into HID++ 0x1B04 CID mappings so existing users' saved button mappings execute via HID++ immediately.
+     */
+    fun bridgeLegacyKeyMappingsToCids(): Int {
+        var bridged = 0
+        for (spec in DefaultRemappableButtons.primaryMouseButtons) {
+            val cid = spec.hidppCid ?: continue
+            if (spec.keyCode <= 0) continue
+            val existingCidAct = getCidAction(cid)
+            val legacyKeyAct = getButtonAction(spec.keyCode)
+            if (existingCidAct == MappedAction.NONE && legacyKeyAct != MappedAction.NONE) {
+                setCidAction(cid, legacyKeyAct)
+                bridged++
+            }
+        }
+        return bridged
+    }
+
     // --- External BT Keyboard Follow Trigger ---
     var followKeyboardEnabled: Boolean
         get() = prefs.getBoolean(KEY_FOLLOW_ENABLED, false)
