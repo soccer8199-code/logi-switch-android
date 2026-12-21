@@ -62,8 +62,6 @@ import kr.logiswitch.data.HidppControlCapability
 import kr.logiswitch.data.LogiDeviceEntry
 import kr.logiswitch.data.SwitchExecutionFeedback
 import kr.logiswitch.data.TransportKind
-import kr.logiswitch.transport.KeyboardReconnectState
-import kr.logiswitch.transport.KeyboardReconnectStatus
 import kr.logiswitch.ui.components.MxMasterHeroIllustration
 import kr.logiswitch.ui.theme.LogiColors
 
@@ -83,8 +81,6 @@ fun DevicesScreen(
     followKeyboardName: String,
     followTargetHostIndex: Int?,
     lastFollowStatus: String?,
-    keyboardAutoReconnectEnabled: Boolean,
-    keyboardReconnectStatus: KeyboardReconnectStatus,
     groupSwitchMode: Boolean,
     onRefreshDevices: () -> Unit,
     onUpdateIconClick: () -> Unit,
@@ -98,8 +94,7 @@ fun DevicesScreen(
     onPickFollowKeyboard: () -> Unit,
     onSelectFollowTargetHost: (Int) -> Unit,
     onTestFollowSwitch: () -> Unit,
-    onToggleKeyboardAutoReconnect: (Boolean) -> Unit,
-    onTriggerKeyboardReconnectNow: () -> Unit,
+    onOpenBluetoothSettings: () -> Unit,
     onToggleGroupSwitchMode: (Boolean) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -264,15 +259,12 @@ fun DevicesScreen(
                 watchedKeyboardConnected = watchedKeyboardConnected,
                 followTargetHostIndex = followTargetHostIndex,
                 lastFollowStatus = lastFollowStatus,
-                keyboardAutoReconnectEnabled = keyboardAutoReconnectEnabled,
-                keyboardReconnectStatus = keyboardReconnectStatus,
                 groupSwitchMode = groupSwitchMode,
                 onToggleFollowKeyboard = onToggleFollowKeyboard,
                 onPickFollowKeyboard = onPickFollowKeyboard,
                 onSelectFollowTargetHost = onSelectFollowTargetHost,
                 onTestFollowSwitch = onTestFollowSwitch,
-                onToggleKeyboardAutoReconnect = onToggleKeyboardAutoReconnect,
-                onTriggerKeyboardReconnectNow = onTriggerKeyboardReconnectNow,
+                onOpenBluetoothSettings = onOpenBluetoothSettings,
                 onToggleGroupSwitchMode = onToggleGroupSwitchMode
             )
         }
@@ -802,15 +794,12 @@ private fun KeyboardSyncCard(
     watchedKeyboardConnected: Boolean,
     followTargetHostIndex: Int?,
     lastFollowStatus: String?,
-    keyboardAutoReconnectEnabled: Boolean,
-    keyboardReconnectStatus: KeyboardReconnectStatus,
     groupSwitchMode: Boolean,
     onToggleFollowKeyboard: (Boolean) -> Unit,
     onPickFollowKeyboard: () -> Unit,
     onSelectFollowTargetHost: (Int) -> Unit,
     onTestFollowSwitch: () -> Unit,
-    onToggleKeyboardAutoReconnect: (Boolean) -> Unit,
-    onTriggerKeyboardReconnectNow: () -> Unit,
+    onOpenBluetoothSettings: () -> Unit,
     onToggleGroupSwitchMode: (Boolean) -> Unit
 ) {
     Column(
@@ -869,23 +858,57 @@ private fun KeyboardSyncCard(
             )
         }
 
-        // Prominent warning banner when Follow is ON but watched keyboard is NOT currently connected
-        if (followKeyboardEnabled && !watchedKeyboardConnected) {
-            Box(
+        // Prominent warning banner + 1-tap Bluetooth Settings shortcut when watched keyboard is NOT connected
+        if (!watchedKeyboardConnected) {
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(LogiColors.Amber.copy(alpha = 0.12f))
-                    .border(1.dp, LogiColors.Amber.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
-                    .padding(horizontal = 10.dp, vertical = 8.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(LogiColors.Amber.copy(alpha = 0.10f))
+                    .border(1.dp, LogiColors.Amber.copy(alpha = 0.40f), RoundedCornerShape(12.dp))
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                if (followKeyboardEnabled) {
+                    Text(
+                        text = "○ 한무무 미연결 — 먼저 키보드를 이 기기에 연결해야 이탈 감지가 작동합니다",
+                        color = LogiColors.Amber,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        lineHeight = 15.sp
+                    )
+                }
                 Text(
-                    text = "○ 한무무 미연결 — 먼저 키보드를 이 기기에 연결해야 이탈 감지가 작동합니다",
-                    color = LogiColors.Amber,
+                    text = "안드로이드 OS 정책상 앱에서 키보드 HID 강제 연결은 불가합니다. 자동 연결이 안 될 때 눌러 바로 연결하세요.",
+                    color = LogiColors.TextSecondary,
                     fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold,
                     lineHeight = 15.sp
                 )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(LogiColors.Elevated)
+                        .border(1.dp, LogiColors.Cyan.copy(alpha = 0.55f), RoundedCornerShape(10.dp))
+                        .clickable(onClick = onOpenBluetoothSettings)
+                        .padding(vertical = 9.dp, horizontal = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Bluetooth,
+                        contentDescription = null,
+                        tint = LogiColors.Cyan,
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "블루투스 설정 바로 열기",
+                        color = LogiColors.Cyan,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
             }
         }
 
@@ -1016,106 +1039,6 @@ private fun KeyboardSyncCard(
                 fontSize = 11.sp,
                 lineHeight = 15.sp
             )
-        }
-
-        HorizontalDivider(color = LogiColors.Border, thickness = 1.dp)
-
-        // Row 1.5: 한무무 자동 재연결 보조 (실험)
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "한무무 자동 재연결 보조 (실험)",
-                        color = LogiColors.TextPrimary,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Text(
-                        text = "이탈 3.5초 후 BLE 자동 대기 · 마우스 복귀 시 빠른 재연결 시도",
-                        color = LogiColors.TextSecondary,
-                        fontSize = 11.sp,
-                        lineHeight = 15.sp
-                    )
-                }
-                Switch(
-                    checked = keyboardAutoReconnectEnabled,
-                    onCheckedChange = onToggleKeyboardAutoReconnect,
-                    colors = SwitchDefaults.colors(
-                        checkedThumbColor = Color(0xFF061620),
-                        checkedTrackColor = LogiColors.Cyan,
-                        uncheckedThumbColor = LogiColors.TextSecondary,
-                        uncheckedTrackColor = LogiColors.Elevated
-                    )
-                )
-            }
-
-            val reconnectBadgeColor = when {
-                watchedKeyboardConnected || keyboardReconnectStatus.state == KeyboardReconnectState.CONNECTED -> LogiColors.Mint
-                keyboardReconnectStatus.state == KeyboardReconnectState.ACTIVE_CONNECTING ||
-                    keyboardReconnectStatus.state == KeyboardReconnectState.VERIFYING_HID ||
-                    keyboardReconnectStatus.state == KeyboardReconnectState.PASSIVE_WAITING ||
-                    keyboardReconnectStatus.state == KeyboardReconnectState.GRACE_WAIT -> LogiColors.Cyan
-                keyboardReconnectStatus.state == KeyboardReconnectState.ACL_ONLY_NO_HID ||
-                    keyboardReconnectStatus.state == KeyboardReconnectState.ERROR -> LogiColors.Amber
-                else -> LogiColors.TextMuted
-            }
-            val reconnectBadgeLabel = if (watchedKeyboardConnected) {
-                "● 연결됨"
-            } else {
-                keyboardReconnectStatus.state.badgeKo
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(reconnectBadgeColor.copy(alpha = 0.10f))
-                        .border(1.dp, reconnectBadgeColor.copy(alpha = 0.35f), RoundedCornerShape(10.dp))
-                        .padding(horizontal = 10.dp, vertical = 8.dp)
-                ) {
-                    Text(
-                        text = reconnectBadgeLabel,
-                        color = reconnectBadgeColor,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(LogiColors.Elevated)
-                        .border(1.dp, LogiColors.Cyan.copy(alpha = 0.55f), RoundedCornerShape(10.dp))
-                        .clickable(onClick = onTriggerKeyboardReconnectNow)
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = "지금 재연결 시도",
-                        color = LogiColors.Cyan,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
-            }
-
-            if (!keyboardReconnectStatus.lastResult.isNullOrBlank()) {
-                Text(
-                    text = "최근 재연결 결과: ${keyboardReconnectStatus.lastResult}",
-                    color = LogiColors.TextMuted,
-                    fontSize = 11.sp,
-                    lineHeight = 15.sp
-                )
-            }
         }
 
         HorizontalDivider(color = LogiColors.Border, thickness = 1.dp)

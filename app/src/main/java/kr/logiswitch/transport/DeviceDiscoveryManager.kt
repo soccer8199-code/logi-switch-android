@@ -93,6 +93,17 @@ object DeviceDiscoveryManager {
     }
 
     /**
+     * Returns ONLY genuine external keyboards currently registered in Android [InputManager]
+     * (never GATT/ACL-only Bluetooth entries, never cover/touchpad devices).
+     */
+    fun scanLiveExternalKeyboardNames(context: Context): List<String> {
+        return scanLiveExternalInputs(context)
+            .filter { !it.isCoverOrTouchpad && it.role == DeviceRole.KEYBOARD }
+            .map { it.name }
+            .distinct()
+    }
+
+    /**
      * Pure deterministic classification & identifier-based deduplication function (unit-testable on JVM).
      */
     internal fun mergeAndClassifyDevices(

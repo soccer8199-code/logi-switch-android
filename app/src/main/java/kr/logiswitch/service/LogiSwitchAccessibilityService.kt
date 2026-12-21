@@ -1,7 +1,6 @@
 package kr.logiswitch.service
 
 import android.accessibilityservice.AccessibilityService
-import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.content.Context
 import android.content.IntentFilter
@@ -46,15 +45,6 @@ class LogiSwitchAccessibilityService : AccessibilityService() {
     private val cachedExternalKeyboards = ConcurrentHashMap<Int, String>()
     private val inputDeviceListener = object : InputManager.InputDeviceListener {
         override fun onInputDeviceAdded(deviceId: Int) {
-            val im = inputManager
-            val dev = im?.let { runCatching { it.getInputDevice(deviceId) }.getOrNull() }
-            if (dev != null && !dev.isVirtual && kr.logiswitch.transport.DeviceDiscoveryManager.isLogitechDeviceName(dev.name)) {
-                kr.logiswitch.transport.KeyboardReconnectHelper.onLogitechMouseReturned(
-                    context = this@LogiSwitchAccessibilityService,
-                    mouseName = dev.name,
-                    isWatchedKeyboardHidConnected = FollowKeyboardController.isWatchedKeyboardInputActive()
-                )
-            }
             val name = cacheIfExternalKeyboard(deviceId) ?: return
             FollowKeyboardController.onKeyboardConnected(
                 context = this@LogiSwitchAccessibilityService,
@@ -161,7 +151,6 @@ class LogiSwitchAccessibilityService : AccessibilityService() {
                         addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
                         addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
                         addAction(BluetoothFollowReceiver.ACTION_HID_HOST_CONNECTION_STATE_CHANGED)
-                        addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
                     },
                     ContextCompat.RECEIVER_EXPORTED
                 )
@@ -178,14 +167,10 @@ class LogiSwitchAccessibilityService : AccessibilityService() {
                     this,
                     cachedExternalKeyboards.values
                 )
-                kr.logiswitch.transport.KeyboardReconnectHelper.syncFromPreferences(
-                    this,
-                    isWatchedKeyboardHidConnected = FollowKeyboardController.isWatchedKeyboardInputActive()
-                )
                 im.registerInputDeviceListener(inputDeviceListener, Handler(Looper.getMainLooper()))
                 DiagnosticLogBus.log(
                     "FOLLOW",
-                    "3중 키보드 이탈 감시 등록 완료 (InputDevice=${cachedExternalKeyboards.values.distinct().joinToString().ifEmpty { "없음" }}, 대상=${prefs.followKeyboardName}, 목표=${prefs.followTargetHostIndex?.let { if (it == AppPreferences.FOLLOW_TARGET_CYCLE) "순환" else "${it + 1}번" } ?: "미지정"}, 재연결보조=${prefs.keyboardAutoReconnectEnabled})"
+                    "3중 키보드 이탈 감시 등록 완료 (InputDevice=${cachedExternalKeyboards.values.distinct().joinToString().ifEmpty { "없음" }}, 대상=${prefs.followKeyboardName}, 목표=${prefs.followTargetHostIndex?.let { if (it == AppPreferences.FOLLOW_TARGET_CYCLE) "순환" else "${it + 1}번" } ?: "미지정"})"
                 )
             }
         }

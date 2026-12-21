@@ -1,7 +1,6 @@
 package kr.logiswitch.service
 
 import android.annotation.SuppressLint
-import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothProfile
 import android.content.BroadcastReceiver
@@ -18,7 +17,6 @@ import kr.logiswitch.data.AppPreferences
 import kr.logiswitch.data.DiagnosticLogBus
 import kr.logiswitch.transport.DeviceDiscoveryManager
 import kr.logiswitch.transport.HidppLiveButtonManager
-import kr.logiswitch.transport.KeyboardReconnectHelper
 import kr.logiswitch.transport.SwitchCoordinator
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -220,23 +218,6 @@ class BluetoothFollowReceiver : BroadcastReceiver() {
     @SuppressLint("MissingPermission")
     override fun onReceive(context: Context, intent: Intent) {
         val action = intent.action ?: return
-
-        if (action == BluetoothAdapter.ACTION_STATE_CHANGED) {
-            val state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
-            when (state) {
-                BluetoothAdapter.STATE_ON -> {
-                    KeyboardReconnectHelper.onBluetoothTurnedOn(
-                        context = context.applicationContext,
-                        isWatchedKeyboardHidConnected = FollowKeyboardController.isWatchedKeyboardInputActive()
-                    )
-                }
-                BluetoothAdapter.STATE_OFF, BluetoothAdapter.STATE_TURNING_OFF -> {
-                    KeyboardReconnectHelper.onBluetoothTurnedOff()
-                }
-            }
-            return
-        }
-
         val device: BluetoothDevice? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
         } else {
@@ -256,11 +237,6 @@ class BluetoothFollowReceiver : BroadcastReceiver() {
                 DeviceDiscoveryManager.onAclConnectionChanged(device.address, true)
                 HidppLiveButtonManager.onLogitechDeviceReturned(
                     context.applicationContext, device.address, devName
-                )
-                KeyboardReconnectHelper.onLogitechMouseReturned(
-                    context = context.applicationContext,
-                    mouseName = devName,
-                    isWatchedKeyboardHidConnected = FollowKeyboardController.isWatchedKeyboardInputActive()
                 )
                 FollowKeyboardController.onKeyboardConnected(
                     context = context.applicationContext,
@@ -292,11 +268,6 @@ class BluetoothFollowReceiver : BroadcastReceiver() {
                     DeviceDiscoveryManager.onAclConnectionChanged(device.address, true)
                     HidppLiveButtonManager.onLogitechDeviceReturned(
                         context.applicationContext, device.address, devName
-                    )
-                    KeyboardReconnectHelper.onLogitechMouseReturned(
-                        context = context.applicationContext,
-                        mouseName = devName,
-                        isWatchedKeyboardHidConnected = FollowKeyboardController.isWatchedKeyboardInputActive()
                     )
                     FollowKeyboardController.onKeyboardConnected(
                         context = context.applicationContext,
@@ -404,8 +375,6 @@ object FollowKeyboardController {
 
         if (wasActiveBefore && isWatched) {
             engine.markKeyboardInputInactive()
-            // Schedule 3.5s grace period -> passive autoConnect=true standby
-            KeyboardReconnectHelper.onKeyboardDeparted(appCtx, eventAddress, label)
         }
 
         if (decision == null) return
@@ -434,7 +403,6 @@ object FollowKeyboardController {
 
         val activatedRealHid = engine.onKeyboardInputActive(source, eventAddress, eventName)
         if (activatedRealHid) {
-            KeyboardReconnectHelper.onKeyboardHidConfirmed(appCtx, label)
             if (cancelPending()) {
                 val msg = "[$source] '$label' 재연결됨 → 예약된 자동 호스트 전환 취소"
                 DiagnosticLogBus.log("FOLLOW", msg)
@@ -443,8 +411,8 @@ object FollowKeyboardController {
                 DiagnosticLogBus.log("FOLLOW", "[$source] 감시 키보드 '$label' HID 입력 연결 감지")
             }
         } else {
-            // ACL_CONNECTED alone: do NOT arm wasKeyboardInputActive so GATT probe failures cannot trigger follow switch
-            DiagnosticLogBus.log("FOLLOW", "[$source] 감시 키보드 '$label' BLE ACL 연결 감지 (HID 입력 대기)")
+            // ACL_CONNECTED alone: do NOT arm wasKeyboardInputActive so bare ACL links never trigger follow switch
+            DiagnosticLogBus.log("FOLLOW", "[$source] 감시 키보드 '$label' BLE ACL 연결 감지 (HID 입력 미확인 — 따라가기 미활성)")
         }
     }
 
