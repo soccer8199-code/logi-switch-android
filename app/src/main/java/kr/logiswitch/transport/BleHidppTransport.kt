@@ -14,6 +14,7 @@ import android.os.Build
 import kr.logiswitch.data.DiagnosticLogBus
 import kr.logiswitch.data.LogiDeviceEntry
 import kr.logiswitch.data.TransportKind
+import kr.logiswitch.engine.BleWireFraming
 import kr.logiswitch.engine.HidppFeatureId
 import kr.logiswitch.engine.HidppPacket
 import kr.logiswitch.engine.HidppSession
@@ -57,6 +58,7 @@ object BleUuidCatalog {
         BluetoothGatt.GATT_WRITE_NOT_PERMITTED -> "GATT_WRITE_NOT_PERMITTED(3) - OS/기기 쓰기 차단"
         BluetoothGatt.GATT_INSUFFICIENT_AUTHENTICATION -> "GATT_INSUFFICIENT_AUTHENTICATION(5) - 페어링/인증 부족"
         BluetoothGatt.GATT_REQUEST_NOT_SUPPORTED -> "GATT_REQUEST_NOT_SUPPORTED(6)"
+        BluetoothGatt.GATT_INVALID_ATTRIBUTE_LENGTH -> "GATT_INVALID_ATTRIBUTE_LENGTH(13) - 특성 쓰기 길이 불일치"
         BluetoothGatt.GATT_INSUFFICIENT_ENCRYPTION -> "GATT_INSUFFICIENT_ENCRYPTION(15) - 암호화 필요"
         8 -> "GATT_CONN_TIMEOUT(8) - 연결 시간 초과"
         19 -> "GATT_CONN_TERMINATE_PEER_USER(19) - 기기가 연결 종료 (호스트 전환 또는 슬립)"
@@ -100,7 +102,7 @@ object BleUuidCatalog {
 class BleHidppTransport private constructor(
     private val gatt: BluetoothGatt,
     private val txChar: BluetoothGattCharacteristic,
-    @Volatile var stripReportId: Boolean,
+    @Volatile var wireFraming: BleWireFraming,
     val isVendorService: Boolean,
     val exposedServiceUuids: List<String>,
     private val callback: InternalGattCallback,
@@ -109,66 +111,77 @@ class BleHidppTransport private constructor(
 
     override val preferredReportType: ReportType = ReportType.LONG
 
+    @Volatile
+    var onUnsolicitedPacket: ((HidppPacket) -> Unit)? = null
+        set(value) {
+            field = value
+            callback.onIncomingPacket = value
+        }
+
+    @Volatile
+    var onDisconnected: ((status: Int) -> Unit)? = null
+        set(value) {
+            field = value
+            callback.onDisconnectedCallback = value
+        }
+
     /**
-     * Probes HID++ Root Ping using the initial framing (19B without Report ID for BLE)
-     * and ONLY retries with the alternate framing (20B with Report ID) if send() succeeded
-     * and the device timed out (HidppTimeoutException).
-     * Never retries or mislabels local GATT write rejections as timeouts.
+     * Probes HID++ Root Ping across wire framing lengths:
+     * - Vendor HID++ (00010001): 18B -> 20B -> 19B
+     * - HOGP (0x1812): 19B -> 18B -> 20B
+     *
+     * Advances to the next framing ONLY on:
+     * 1) GATT_INVALID_ATTRIBUTE_LENGTH (status 13), OR
+     * 2) HidppTimeoutException (write succeeded, no reply in that framing).
+     * Immediately stops on permission/auth/encryption errors (3, 5, 15) or API 33+ immediate rejections.
      */
     fun probeHidppFraming(session: HidppSession): Result<kr.logiswitch.engine.ProtocolVersionInfo> {
-        val firstLabel = if (stripReportId) "19B(ReportID 제외)" else "20B(ReportID 포함)"
-        DiagnosticLogBus.log("BLE-HID++", "$transportName Ping 시도 #1 [$firstLabel]")
-        val first = session.ping(timeoutMs = 1200L)
-        if (first.isSuccess) {
-            val v = first.getOrThrow()
-            DiagnosticLogBus.log("BLE-HID++", "$transportName Ping 성공 [$firstLabel]: HID++ v${v.major}.${v.minor}")
-            return first
+        val candidates = if (isVendorService) {
+            listOf(BleWireFraming.BLE_18B, BleWireFraming.LONG_20B, BleWireFraming.BODY_19B)
+        } else {
+            listOf(BleWireFraming.BODY_19B, BleWireFraming.BLE_18B, BleWireFraming.LONG_20B)
         }
 
-        val firstErr = first.exceptionOrNull()
-        // If writeCharacteristic itself was rejected or failed at GATT layer, do NOT retry 20B or call it a timeout
-        if (firstErr !is kr.logiswitch.engine.HidppTimeoutException) {
-            DiagnosticLogBus.log(
-                "BLE-HID++",
-                "$transportName Ping #1 전송/GATT 실패로 즉시 중단 (포맷 재시도 안 함): ${firstErr?.message}"
-            )
-            return first
-        }
+        var lastResult: Result<kr.logiswitch.engine.ProtocolVersionInfo> =
+            Result.failure(IllegalStateException("프레이밍 후보가 비어 있습니다."))
 
-        // Only flip framing when write succeeded and device timed out waiting for reply
-        stripReportId = !stripReportId
-        val secondLabel = if (stripReportId) "19B(ReportID 제외)" else "20B(ReportID 포함)"
-        DiagnosticLogBus.log(
-            "BLE-HID++",
-            "$transportName Ping #1 응답 타임아웃 → 포맷 전환 재시도 #2 [$secondLabel]"
-        )
-        val second = session.ping(timeoutMs = 1200L)
-        if (second.isSuccess) {
-            val v = second.getOrThrow()
-            DiagnosticLogBus.log("BLE-HID++", "$transportName Ping 성공 [$secondLabel]: HID++ v${v.major}.${v.minor}")
-            return second
+        for ((idx, framing) in candidates.withIndex()) {
+            wireFraming = framing
+            DiagnosticLogBus.log("BLE-HID++", "$transportName Ping 시도 #${idx + 1} [${framing.label}]")
+            val res = session.ping(timeoutMs = 1200L)
+            if (res.isSuccess) {
+                val v = res.getOrThrow()
+                DiagnosticLogBus.log("BLE-HID++", "$transportName Ping 성공 [${framing.label}]: HID++ v${v.major}.${v.minor}")
+                return res
+            }
+            lastResult = res
+            val err = res.exceptionOrNull()
+            if (!shouldRetryAlternateFraming(err)) {
+                DiagnosticLogBus.log(
+                    "BLE-HID++",
+                    "$transportName Ping #${idx + 1} 비길이 쓰기/권한 오류로 즉시 중단: ${err?.message}"
+                )
+                return res
+            }
+            if (idx + 1 < candidates.size) {
+                DiagnosticLogBus.log(
+                    "BLE-HID++",
+                    "$transportName Ping #${idx + 1} [${framing.label}] 실패(${err?.message}) → 다음 길이(${candidates[idx + 1].label}) 폴백"
+                )
+            }
         }
-        DiagnosticLogBus.log("BLE-HID++", "$transportName Ping #2 실패: ${second.exceptionOrNull()?.message}")
-        return second
+        return lastResult
     }
 
     override fun send(packet: HidppPacket): Result<Unit> {
-        val bytes = if (stripReportId) packet.toBytesWithoutReportId() else packet.toBytes()
+        val bytes = packet.toBytesForFraming(wireFraming)
         return callback.writeCharacteristicBlocking(gatt, txChar, bytes, 1500L)
     }
 
     override fun receive(timeoutMs: Long): Result<HidppPacket?> {
         val raw = callback.incomingQueue.poll(timeoutMs, TimeUnit.MILLISECONDS)
             ?: return Result.success(null)
-        return if (stripReportId) {
-            // Try decoding with Report ID first in case device includes it; otherwise prepend LONG/SHORT
-            HidppPacket.decode(raw).recoverCatching {
-                val type = if (raw.size >= 19) ReportType.LONG else ReportType.SHORT
-                HidppPacket.decodeWithoutReportId(type, raw).getOrThrow()
-            }
-        } else {
-            HidppPacket.decode(raw)
-        }
+        return HidppPacket.decodeAuto(raw, HidppPacket.DIRECT_DEVICE_INDEX)
     }
 
     override fun close() {
@@ -202,6 +215,12 @@ class BleHidppTransport private constructor(
 
         val incomingQueue = LinkedBlockingQueue<ByteArray>()
 
+        @Volatile
+        var onIncomingPacket: ((HidppPacket) -> Unit)? = null
+
+        @Volatile
+        var onDisconnectedCallback: ((status: Int) -> Unit)? = null
+
         @SuppressLint("MissingPermission")
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
             try {
@@ -227,6 +246,7 @@ class BleHidppTransport private constructor(
                     connectedLatch.countDown()
                     servicesLatch.countDown()
                     writeLatch?.countDown()
+                    runCatching { onDisconnectedCallback?.invoke(status) }
                 }
             } catch (t: Throwable) {
                 DiagnosticLogBus.log("BLE", "$deviceLabel onConnectionStateChange 예외(${t.javaClass.simpleName}): ${t.message}")
@@ -283,7 +303,14 @@ class BleHidppTransport private constructor(
         private fun handleNotify(uuid: UUID, value: ByteArray) {
             val hex = value.joinToString(" ") { "%02X".format(it.toInt() and 0xFF) }
             DiagnosticLogBus.log("BLE-RX", "$deviceLabel [$uuid] (${value.size}B): $hex")
-            incomingQueue.offer(value.copyOf())
+            val copy = value.copyOf()
+            incomingQueue.offer(copy)
+            val listener = onIncomingPacket
+            if (listener != null) {
+                HidppPacket.decodeAuto(copy, HidppPacket.DIRECT_DEVICE_INDEX).onSuccess { pkt ->
+                    runCatching { listener(pkt) }
+                }
+            }
         }
 
         @Deprecated("Deprecated in API 33")
@@ -539,11 +566,19 @@ class BleHidppTransport private constructor(
         }
 
         /**
-         * Pure testable framing probe logic: only flips framing on HidppTimeoutException,
-         * never on local GATT write rejections (BleWriteRejectedException).
+         * Pure testable framing probe policy:
+         * - Retries alternate framing length ONLY on:
+         *   1) GATT_INVALID_ATTRIBUTE_LENGTH (callbackStatus == 13)
+         *   2) HidppTimeoutException (write succeeded, no reply in that length)
+         * - Immediately stops on permission/auth/encryption errors (3, 5, 15) or API 33+ immediate rejections.
          */
         internal fun shouldRetryAlternateFraming(error: Throwable?): Boolean {
-            return error is kr.logiswitch.engine.HidppTimeoutException
+            if (error is kr.logiswitch.engine.HidppTimeoutException) return true
+            if (error is BleWriteRejectedException) {
+                return error.initiatedCode == 0 &&
+                    error.callbackStatus == BluetoothGatt.GATT_INVALID_ATTRIBUTE_LENGTH
+            }
+            return false
         }
 
         @SuppressLint("MissingPermission")
@@ -828,7 +863,7 @@ class BleHidppTransport private constructor(
                     BleHidppTransport(
                         gatt = gatt,
                         txChar = chosen,
-                        stripReportId = true,
+                        wireFraming = if (isVendor) BleWireFraming.BLE_18B else BleWireFraming.BODY_19B,
                         isVendorService = isVendor,
                         exposedServiceUuids = exposedShortUuids,
                         callback = cb,
@@ -864,7 +899,7 @@ class BleHidppTransport private constructor(
                     val ping = transport.probeHidppFraming(session)
                     if (ping.isSuccess) {
                         val v = ping.getOrThrow()
-                        val line = "HID++ Ping 성공: 프로토콜 v${v.major}.${v.minor} (${if (transport.stripReportId) "19B" else "20B"})"
+                        val line = "HID++ Ping 성공: 프로토콜 v${v.major}.${v.minor} (${transport.wireFraming.label})"
                         DiagnosticLogBus.log("BLE-DIAG", line)
                         sb.appendLine(line)
                     } else {
@@ -890,7 +925,7 @@ class BleHidppTransport private constructor(
                             val hostInfo = session.getHostInfo()
                             if (hostInfo.isSuccess) {
                                 val hi = hostInfo.getOrThrow()
-                                val hLine = "현재 호스트: ${hi.currentHostDisplayNumber} / 총 ${hi.hostCount}개 채널"
+                                val hLine = "현재 호스트(0x1814): ${hi.currentHostDisplayNumber} / 총 ${hi.hostCount}개 채널"
                                 DiagnosticLogBus.log("BLE-DIAG", hLine)
                                 sb.appendLine(hLine)
                             }
@@ -899,6 +934,27 @@ class BleHidppTransport private constructor(
                         val line = "CHANGE_HOST(0x1814) 조회 실패: ${chFeat.exceptionOrNull()?.message}"
                         DiagnosticLogBus.log("BLE-DIAG", line)
                         sb.appendLine(line)
+                    }
+
+                    val hostsInfo = session.getHostsInfo()
+                    if (hostsInfo.isSuccess) {
+                        val hi = hostsInfo.getOrThrow()
+                        val line = "HOSTS_INFO(0x1815): 현재 ${hi.currentHostIndex + 1} / 총 ${hi.hostCount}개 (cap=0x%02X)".format(hi.capabilityFlags)
+                        DiagnosticLogBus.log("BLE-DIAG", line)
+                        sb.appendLine(line)
+                    }
+
+                    val reprog = session.enumerateReprogControls()
+                    if (reprog.isSuccess) {
+                        val (featIdx, controls) = reprog.getOrThrow()
+                        val hdr = "REPROG_CONTROLS_V4(0x1B04): idx=0x%02X, 총 ${controls.size}개 버튼".format(featIdx)
+                        DiagnosticLogBus.log("BLE-DIAG", hdr)
+                        sb.appendLine(hdr)
+                        controls.forEach { c ->
+                            val line = "  CID=${c.cidHex} task=0x%04X divert=${c.isDivertable} reprog=${c.isReprogrammable} virtual=${c.isVirtual}".format(c.taskId)
+                            DiagnosticLogBus.log("BLE-DIAG", line)
+                            sb.appendLine(line)
+                        }
                     }
 
                     sb.toString().trim().ifEmpty { "BLE 진단 완료 (로그 참조)" }

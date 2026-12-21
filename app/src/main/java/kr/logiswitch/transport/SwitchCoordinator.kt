@@ -302,7 +302,22 @@ class SwitchCoordinator(private val context: Context) {
                                 attemptResult = DeviceSwitchResult(candidate.id, candidate.displayName, targetHostIndex, false, false, reason, System.currentTimeMillis() - started)
                             } else {
                                 val ver = pingRes.getOrThrow()
-                                recordStep("STEP 4 · HID++", "[$candTag] Ping 성공 (HID++ v${ver.major}.${ver.minor}, ${if (tr.stripReportId) "19B" else "20B"}) → CHANGE_HOST(0x1814) 전송")
+                                recordStep("STEP 4 · HID++", "[$candTag] Ping 성공 (HID++ v${ver.major}.${ver.minor}, ${tr.wireFraming.label})")
+
+                                // Query 0x1815 HOSTS_INFO & 0x1B04 REPROG_CONTROLS_V4 feature indices for diagnostics & local channel confirmation
+                                session.getHostsInfo().onSuccess { hi ->
+                                    recordStep("STEP 4 · HID++", "HOSTS_INFO(0x1815): 현재 ${hi.currentHostIndex + 1} / 총 ${hi.hostCount}개 채널")
+                                    if (hi.currentHostIndex in 0..2 && prefs.localDeviceChannelIndex == null) {
+                                        prefs.localDeviceChannelIndex = hi.currentHostIndex
+                                    }
+                                }
+                                session.resolveFeature(kr.logiswitch.engine.HidppFeatureId.REPROG_CONTROLS_V4).onSuccess { rf ->
+                                    if (rf.isSupported) {
+                                        recordStep("STEP 4 · HID++", "REPROG_CONTROLS_V4(0x1B04): idx=0x%02X, ver=${rf.featureVersion}".format(rf.featureIndex))
+                                    }
+                                }
+
+                                recordStep("STEP 4 · HID++", "[$candTag] CHANGE_HOST(0x1814) → ${targetHostIndex + 1}번 전송")
                                 when (val out = session.setCurrentHost(targetHostIndex)) {
                                     is HostSwitchOutcome.Switched -> {
                                         usedBleSuccess = true
@@ -345,7 +360,7 @@ class SwitchCoordinator(private val context: Context) {
 
         val capability = when {
             usedUsbSuccess -> HidppControlCapability.AVAILABLE_USB
-            usedBleSuccess -> HidppControlCapability.AVAILABLE_BLE
+            usedBleSuccess -> HidppControlCapability.BLE_VENDOR_HIDPP
             noHidppCharObserved -> HidppControlCapability.BLOCKED_BY_ANDROID_BLE
             else -> detectFastCapability(snap)
         }

@@ -233,6 +233,107 @@ object HidppCommands {
         )
         return HidppPacket(reportType, deviceIndex, featureIndex, 0x03, softwareId, payload)
     }
+
+    /**
+     * Safely enables or disables HID++ 0x1B04 button diversion (divert bit 0 + dvalid bit 1).
+     * Hard safety guard: NEVER allows diverting primary Left Click (0x0050) or Right Click (0x0051).
+     */
+    fun reprogV4SetCidDivert(
+        deviceIndex: Int,
+        featureIndex: Int,
+        cid: Int,
+        divert: Boolean,
+        reportType: ReportType = ReportType.LONG,
+        softwareId: Int = HidppPacket.DEFAULT_SOFTWARE_ID
+    ): HidppPacket {
+        require(!ReprogControlInfo.isProtectedPrimaryClick(cid)) {
+            "안전 차단: 좌클릭(0x0050)과 우클릭(0x0051)은 어떠한 경우에도 divert할 수 없습니다 (cid=0x%04X)".format(cid)
+        }
+        // flags: bit 0 = divert (1=on, 0=off), bit 1 = dvalid (1=apply divert bit)
+        val flags = if (divert) 0x03 else 0x02
+        return reprogV4SetCidReporting(
+            deviceIndex = deviceIndex,
+            featureIndex = featureIndex,
+            cid = cid,
+            flags = flags,
+            remapCid = 0,
+            reportType = reportType,
+            softwareId = softwareId
+        )
+    }
+
+    fun parseReprogV4CidInfo(response: HidppPacket): ReprogControlInfo {
+        val p = response.payload
+        fun u8(idx: Int): Int = if (idx < p.size) p[idx].toInt() and 0xFF else 0
+        val cid = (u8(0) shl 8) or u8(1)
+        val taskId = (u8(2) shl 8) or u8(3)
+        val flags = u8(4)
+        val pos = u8(5)
+        val group = u8(6)
+        val groupMask = u8(7)
+        val additionalFlags = u8(8)
+        return ReprogControlInfo(
+            cid = cid,
+            taskId = taskId,
+            flags = flags,
+            pos = pos,
+            group = group,
+            groupMask = groupMask,
+            additionalFlags = additionalFlags
+        )
+    }
+
+    /**
+     * Parses 0x1B04 Event 0 (divertedButtonsEvent): up to 4 uint16 big-endian CIDs currently held down.
+     */
+    fun parseDivertedButtonsEvent(packet: HidppPacket): List<Int> {
+        val p = packet.payload
+        val pressed = mutableListOf<Int>()
+        for (i in 0 until 4) {
+            val offset = i * 2
+            if (offset + 1 >= p.size) break
+            val cid = ((p[offset].toInt() and 0xFF) shl 8) or (p[offset + 1].toInt() and 0xFF)
+            if (cid == 0) break
+            pressed += cid
+        }
+        return pressed
+    }
+}
+
+data class ReprogControlInfo(
+    val cid: Int,
+    val taskId: Int,
+    val flags: Int,
+    val pos: Int,
+    val group: Int,
+    val groupMask: Int,
+    val additionalFlags: Int
+) {
+    val isMouse: Boolean get() = (flags and 0x01) != 0
+    val isFKey: Boolean get() = (flags and 0x02) != 0
+    val isHotKey: Boolean get() = (flags and 0x04) != 0
+    val isFnToggle: Boolean get() = (flags and 0x08) != 0
+    val isReprogrammable: Boolean get() = (flags and 0x10) != 0
+    val isDivertable: Boolean get() = (flags and 0x20) != 0
+    val isPersist: Boolean get() = (flags and 0x40) != 0
+    val isVirtual: Boolean get() = (flags and 0x80) != 0
+    val isRawXyCapable: Boolean get() = (additionalFlags and 0x01) != 0
+    val isProtectedPrimaryClick: Boolean get() = isProtectedPrimaryClick(cid)
+
+    val cidHex: String get() = "0x%04X".format(cid)
+
+    companion object {
+        const val CID_LEFT_CLICK = 0x0050
+        const val CID_RIGHT_CLICK = 0x0051
+        const val CID_MIDDLE_CLICK = 0x0052
+        const val CID_BACK = 0x0053
+        const val CID_FORWARD = 0x0056
+        const val CID_GESTURE_THUMB = 0x00C3
+        const val CID_SMART_SHIFT = 0x00C4
+
+        fun isProtectedPrimaryClick(cid: Int): Boolean =
+            cid == CID_LEFT_CLICK || cid == CID_RIGHT_CLICK
+    }
 }
 
 data class FeatureResolution(

@@ -58,30 +58,51 @@ fun ButtonsScreen(
     remapEnabled: Boolean,
     isAccessibilityEnabled: Boolean,
     isCapturingKey: Boolean,
+    hidppLiveConnected: Boolean,
     channelNames: List<String>,
     buttonActions: Map<Int, MappedAction>,
+    cidActions: Map<Int, MappedAction>,
     customKeyCodes: Set<Int>,
+    knownCids: Set<Int>,
     onToggleRemapEnabled: (Boolean) -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
-    onSelectButtonAction: (keyCode: Int, action: MappedAction) -> Unit,
+    onSelectButtonAction: (keyCode: Int, hidppCid: Int?, action: MappedAction) -> Unit,
+    onSelectCidAction: (cid: Int, action: MappedAction) -> Unit,
     onStartCaptureKey: () -> Unit,
     onCancelCaptureKey: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    var editingButton by remember { mutableStateOf<Pair<Int, String>?>(null) }
+    // Pair of (title, Triple(keyCodeOrNull, cidOrNull, currentAction))
+    var editingTarget by remember { mutableStateOf<Triple<String, Int?, Int?>?>(null) }
 
     val primaryCodes = remember { DefaultRemappableButtons.primaryMouseButtons.map { it.keyCode }.toSet() }
+    val primaryCids = remember { DefaultRemappableButtons.primaryMouseButtons.mapNotNull { it.hidppCid }.toSet() }
+
     val customSpecs = remember(customKeyCodes) {
         customKeyCodes
-            .filter { !primaryCodes.contains(it) }
+            .filter { !primaryCodes.contains(it) && it > 0 }
             .sorted()
             .map { code ->
                 RemappableButtonSpec(
                     keyCode = code,
-                    labelKo = "감지된 버튼 (${KeyEvent.keyCodeToString(code).removePrefix("KEYCODE_")})",
-                    hint = "사용자 추가 버튼"
+                    labelKo = "감지된 키 (${KeyEvent.keyCodeToString(code).removePrefix("KEYCODE_")})",
+                    hint = "Android 키 매핑"
                 )
             }
+    }
+
+    val customCids = remember(knownCids) {
+        knownCids.filter { !primaryCids.contains(it) }.sorted()
+    }
+
+    // Merge primary keyCode & CID actions for the diagram badges
+    val diagramActions = remember(buttonActions, cidActions) {
+        DefaultRemappableButtons.primaryMouseButtons.associate { spec ->
+            val act = spec.hidppCid?.let { cidActions[it] }?.takeIf { it != MappedAction.NONE }
+                ?: buttonActions[spec.keyCode]
+                ?: MappedAction.NONE
+            spec.keyCode to act
+        }
     }
 
     LazyColumn(
@@ -157,39 +178,78 @@ fun ButtonsScreen(
         // Interactive MX Master 4 Diagram
         item {
             InteractiveMxMasterDiagram(
-                buttonActions = buttonActions,
+                buttonActions = diagramActions,
                 channelNames = channelNames,
-                onSelectButton = { code, title -> editingButton = code to title }
+                onSelectButton = { code, title ->
+                    val preset = DefaultRemappableButtons.primaryMouseButtons.firstOrNull { it.keyCode == code }
+                    editingTarget = Triple(title, code, preset?.hidppCid)
+                }
             )
         }
 
         // Primary Mouse Buttons List
         item {
-            Text(
-                text = "주요 버튼",
-                color = LogiColors.TextSecondary,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.padding(start = 4.dp)
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "MX Master 4 주요 버튼",
+                    color = LogiColors.TextSecondary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f)
+                )
+                Text(
+                    text = if (hidppLiveConnected) "● HID++ 직접 감지 활성" else "HID++ 대기 · Android 키",
+                    color = if (hidppLiveConnected) LogiColors.Mint else LogiColors.TextMuted,
+                    fontSize = 11.sp
+                )
+            }
         }
 
         items(DefaultRemappableButtons.primaryMouseButtons, key = { it.keyCode }) { spec ->
-            val currentAction = buttonActions[spec.keyCode] ?: MappedAction.NONE
+            val currentAction = spec.hidppCid?.let { cidActions[it] }?.takeIf { it != MappedAction.NONE }
+                ?: buttonActions[spec.keyCode]
+                ?: MappedAction.NONE
             ButtonMappingRow(
                 title = spec.labelKo,
                 subtitle = spec.hint,
                 actionLabel = currentAction.labelWithChannels(channelNames),
                 isCustomized = currentAction != MappedAction.NONE,
-                onClick = { editingButton = spec.keyCode to spec.labelKo }
+                onClick = { editingTarget = Triple(spec.labelKo, spec.keyCode, spec.hidppCid) }
             )
         }
 
-        // Custom Captured Buttons
+        // Custom Captured HID++ CID Buttons (e.g., MX Master 4 newly detected Gesture/Haptic CID)
+        if (customCids.isNotEmpty()) {
+            item {
+                Text(
+                    text = "감지된 HID++ 마우스 버튼 (0x1B04)",
+                    color = LogiColors.TextSecondary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(start = 4.dp, top = 4.dp)
+                )
+            }
+            items(customCids, key = { "cid_$it" }) { cid ->
+                val currentAction = cidActions[cid] ?: MappedAction.NONE
+                val title = "HID++ 버튼 (0x%04X)".format(cid)
+                ButtonMappingRow(
+                    title = title,
+                    subtitle = "HID++ 직접 감지 (0x1B04 divert)",
+                    actionLabel = currentAction.labelWithChannels(channelNames),
+                    isCustomized = currentAction != MappedAction.NONE,
+                    onClick = { editingTarget = Triple(title, null, cid) }
+                )
+            }
+        }
+
+        // Custom Captured Android Key Buttons
         if (customSpecs.isNotEmpty()) {
             item {
                 Text(
-                    text = "추가 감지된 버튼",
+                    text = "추가 감지된 Android 키",
                     color = LogiColors.TextSecondary,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -203,12 +263,12 @@ fun ButtonsScreen(
                     subtitle = spec.hint,
                     actionLabel = currentAction.labelWithChannels(channelNames),
                     isCustomized = currentAction != MappedAction.NONE,
-                    onClick = { editingButton = spec.keyCode to spec.labelKo }
+                    onClick = { editingTarget = Triple(spec.labelKo, spec.keyCode, null) }
                 )
             }
         }
 
-        // Auto-detect other button card
+        // 3-Way Auto-detect other button card
         item {
             Row(
                 modifier = Modifier
@@ -235,16 +295,16 @@ fun ButtonsScreen(
                 Spacer(modifier = Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = if (isCapturingKey) "버튼 입력 대기 중..." else "기타 버튼 자동 감지",
+                        text = if (isCapturingKey) "3중 버튼 자동 감지 중..." else "기타 버튼 자동 감지",
                         color = LogiColors.TextPrimary,
                         fontSize = 14.sp,
                         fontWeight = FontWeight.SemiBold
                     )
                     Text(
                         text = if (isCapturingKey) {
-                            "추가할 마우스 버튼을 지금 한 번 눌러주세요 (다시 누르면 취소)"
+                            "마우스 제스처·사이드·휠 버튼을 지금 눌러주세요 (HID++ / Motion / Key 동시 감지 · 탭하면 취소)"
                         } else {
-                            "목록에 없는 마우스/키보드 버튼을 눌러 바로 추가"
+                            "앞뒤 위 제스처 키·Actions Ring·사이드 버튼을 눌러 자동 등록"
                         },
                         color = LogiColors.TextSecondary,
                         fontSize = 12.sp
@@ -257,12 +317,14 @@ fun ButtonsScreen(
     }
 
     // ModalBottomSheet for 1-tap Korean action selection
-    editingButton?.let { (keyCode, buttonTitle) ->
-        val currentAction = buttonActions[keyCode] ?: MappedAction.NONE
+    editingTarget?.let { (buttonTitle, keyCode, cid) ->
+        val currentAction = cid?.let { cidActions[it] }?.takeIf { it != MappedAction.NONE }
+            ?: keyCode?.let { buttonActions[it] }
+            ?: MappedAction.NONE
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
         ModalBottomSheet(
-            onDismissRequest = { editingButton = null },
+            onDismissRequest = { editingTarget = null },
             sheetState = sheetState,
             containerColor = LogiColors.Card,
             contentColor = LogiColors.TextPrimary
@@ -281,7 +343,8 @@ fun ButtonsScreen(
                     fontWeight = FontWeight.Bold
                 )
                 Text(
-                    text = "이 버튼을 눌렀을 때 실행할 동작을 선택하세요",
+                    text = if (cid != null) "HID++ 직접 감지(0x%04X)로 실행할 동작을 선택하세요".format(cid)
+                    else "이 버튼을 눌렀을 때 실행할 동작을 선택하세요",
                     color = LogiColors.TextSecondary,
                     fontSize = 12.sp
                 )
@@ -292,8 +355,12 @@ fun ButtonsScreen(
                         label = action.labelWithChannels(channelNames),
                         selected = currentAction == action,
                         onClick = {
-                            onSelectButtonAction(keyCode, action)
-                            editingButton = null
+                            if (keyCode != null) {
+                                onSelectButtonAction(keyCode, cid, action)
+                            } else if (cid != null) {
+                                onSelectCidAction(cid, action)
+                            }
+                            editingTarget = null
                         }
                     )
                 }
@@ -315,8 +382,12 @@ fun ButtonsScreen(
                         label = action.labelKo,
                         selected = currentAction == action,
                         onClick = {
-                            onSelectButtonAction(keyCode, action)
-                            editingButton = null
+                            if (keyCode != null) {
+                                onSelectButtonAction(keyCode, cid, action)
+                            } else if (cid != null) {
+                                onSelectCidAction(cid, action)
+                            }
+                            editingTarget = null
                         }
                     )
                 }

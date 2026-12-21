@@ -46,6 +46,15 @@ class LogiSwitchAccessibilityService : AccessibilityService() {
             isRemapEnabled = { ::prefs.isInitialized && prefs.remapEnabled },
             getActionForKeyCode = { code -> prefs.getButtonAction(code) },
             executeHostSwitch = { hostIdx ->
+                val lastHidpp = kr.logiswitch.transport.HidppLiveButtonManager.lastHidppTriggerMs.get()
+                if (System.currentTimeMillis() - lastHidpp < 450L) {
+                    DiagnosticLogBus.log("REMAP-RESULT", "HID++ 직접 감지에서 이미 처리됨(중복 실행 방지)")
+                    return@KeyRemapRouter SwitchExecutionFeedback(
+                        succeeded = false,
+                        title = "HID++ 직접 감지로 이미 처리됨",
+                        detail = "중복 전환을 방지했습니다."
+                    )
+                }
                 serviceScope.launch {
                     runCatching {
                         val outcome = coordinator.switchToHostDetailed(hostIdx, prefs.remapUsesGroupSwitch)

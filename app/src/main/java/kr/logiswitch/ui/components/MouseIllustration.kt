@@ -140,6 +140,13 @@ private fun DrawScope.drawMxMaster4Body(
     )
 
     if (showDetailButtons) {
+        // MX Master 4 dedicated Gesture button above Forward/Back side buttons
+        drawRoundRect(
+            color = Color(0xFF6B7B96),
+            topLeft = Offset(left + w * 0.20f, top + h * 0.35f),
+            size = Size(w * 0.08f, h * 0.065f),
+            cornerRadius = CornerRadius(5f, 5f)
+        )
         // Side Forward button (upper)
         drawRoundRect(
             color = Color(0xFF5A6880),
@@ -154,12 +161,12 @@ private fun DrawScope.drawMxMaster4Body(
             size = Size(w * 0.075f, h * 0.085f),
             cornerRadius = CornerRadius(5f, 5f)
         )
-        // Thumb gesture pad ridge
+        // MX Master 4 Thumb Haptic Sense Panel / Actions Ring
         drawRoundRect(
             color = Color(0xFF455064),
-            topLeft = Offset(left + w * 0.12f, top + h * 0.675f),
-            size = Size(w * 0.11f, h * 0.075f),
-            cornerRadius = CornerRadius(6f, 6f)
+            topLeft = Offset(left + w * 0.11f, top + h * 0.675f),
+            size = Size(w * 0.12f, h * 0.085f),
+            cornerRadius = CornerRadius(8f, 8f)
         )
     }
 
@@ -222,12 +229,20 @@ private data class MouseHotspotDef(
 
 private val MX_MASTER_HOTSPOTS = listOf(
     MouseHotspotDef(
+        keyCode = kr.logiswitch.data.DefaultRemappableButtons.VIRTUAL_KEYCODE_TOP_GESTURE,
+        title = "제스처 (앞·뒤 위)",
+        mouseRelX = 0.24f,
+        mouseRelY = 0.38f,
+        onRightSide = false,
+        pillCenterRelY = 0.18f
+    ),
+    MouseHotspotDef(
         keyCode = KeyEvent.KEYCODE_FORWARD,
         title = "사이드 앞 버튼",
         mouseRelX = 0.215f,
         mouseRelY = 0.49f,
         onRightSide = false,
-        pillCenterRelY = 0.30f
+        pillCenterRelY = 0.50f
     ),
     MouseHotspotDef(
         keyCode = KeyEvent.KEYCODE_BACK,
@@ -235,7 +250,7 @@ private val MX_MASTER_HOTSPOTS = listOf(
         mouseRelX = 0.205f,
         mouseRelY = 0.60f,
         onRightSide = false,
-        pillCenterRelY = 0.66f
+        pillCenterRelY = 0.82f
     ),
     MouseHotspotDef(
         keyCode = KeyEvent.KEYCODE_BUTTON_3,
@@ -243,15 +258,15 @@ private val MX_MASTER_HOTSPOTS = listOf(
         mouseRelX = 0.55f,
         mouseRelY = 0.24f,
         onRightSide = true,
-        pillCenterRelY = 0.28f
+        pillCenterRelY = 0.26f
     ),
     MouseHotspotDef(
         keyCode = KeyEvent.KEYCODE_BUTTON_THUMBL,
-        title = "엄지(제스처) 버튼",
+        title = "엄지 패널(Ring)",
         mouseRelX = 0.175f,
-        mouseRelY = 0.71f,
+        mouseRelY = 0.72f,
         onRightSide = true,
-        pillCenterRelY = 0.70f
+        pillCenterRelY = 0.72f
     )
 )
 

@@ -194,6 +194,63 @@ class HidppSession(
     }
 
     /**
+     * Queries HOSTS_INFO (0x1815) getFeatureInfo().
+     */
+    fun getHostsInfo(): Result<HostsInfoSummary> {
+        val feat = resolveFeature(HidppFeatureId.HOSTS_INFO).getOrElse { return Result.failure(it) }
+        if (!feat.isSupported) {
+            return Result.failure(HidppUnsupportedFeatureException(HidppFeatureId.HOSTS_INFO))
+        }
+        return request(
+            HidppCommands.hostsInfoGetFeatureInfo(deviceIndex, feat.featureIndex, transport.preferredReportType, softwareId)
+        ).map { HidppCommands.parseHostsInfoFeatureInfo(it) }
+    }
+
+    /**
+     * Dynamically enumerates all controls exposed by REPROG_CONTROLS_V4 (0x1B04).
+     * Returns Pair(featureIndex, controlsList).
+     */
+    fun enumerateReprogControls(): Result<Pair<Int, List<ReprogControlInfo>>> {
+        val feat = resolveFeature(HidppFeatureId.REPROG_CONTROLS_V4).getOrElse { return Result.failure(it) }
+        if (!feat.isSupported) {
+            return Result.failure(HidppUnsupportedFeatureException(HidppFeatureId.REPROG_CONTROLS_V4))
+        }
+        val countResp = request(
+            HidppCommands.reprogV4GetCount(deviceIndex, feat.featureIndex, transport.preferredReportType, softwareId)
+        ).getOrElse { return Result.failure(it) }
+        val count = HidppCommands.parseReprogV4Count(countResp).coerceIn(0, 64)
+        val controls = mutableListOf<ReprogControlInfo>()
+        for (idx in 0 until count) {
+            val infoResp = request(
+                HidppCommands.reprogV4GetCidInfo(deviceIndex, feat.featureIndex, idx, transport.preferredReportType, softwareId)
+            ).getOrNull() ?: continue
+            controls += HidppCommands.parseReprogV4CidInfo(infoResp)
+        }
+        return Result.success(feat.featureIndex to controls)
+    }
+
+    /**
+     * Safely enables or disables HID++ 0x1B04 diversion for [cid].
+     * Rejects primary left/right clicks (0x0050 / 0x0051).
+     */
+    fun setCidDivert(reprogFeatureIndex: Int, cid: Int, divert: Boolean): Result<Unit> {
+        if (ReprogControlInfo.isProtectedPrimaryClick(cid)) {
+            return Result.failure(
+                IllegalArgumentException("좌클릭(0x0050)/우클릭(0x0051)은 divert할 수 없습니다.")
+            )
+        }
+        val req = HidppCommands.reprogV4SetCidDivert(
+            deviceIndex = deviceIndex,
+            featureIndex = reprogFeatureIndex,
+            cid = cid,
+            divert = divert,
+            reportType = transport.preferredReportType,
+            softwareId = softwareId
+        )
+        return request(req).map { Unit }
+    }
+
+    /**
      * Queries CHANGE_HOST (0x1814) getHostInfo().
      */
     fun getHostInfo(): Result<ChangeHostInfo> {

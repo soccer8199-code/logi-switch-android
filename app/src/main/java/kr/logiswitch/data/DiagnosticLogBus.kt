@@ -24,6 +24,7 @@ object DiagnosticLogBus {
     private const val MAX_INPUT_EVENTS = 60
     private const val TRACE_FILE_NAME = "logiswitch_trace.log"
     private const val CRASH_FILE_NAME = "logiswitch_last_crash.log"
+    private const val VERSION_HEADER_PREFIX = "#VERSION="
 
     private val MAC_REGEX = Regex("""(?i)\b([0-9A-F]{2}:){5}[0-9A-F]{2}\b""")
     private val USB_PATH_REGEX = Regex("""/dev/bus/usb/\d+/\d+""")
@@ -32,6 +33,9 @@ object DiagnosticLogBus {
 
     @Volatile
     private var storageDir: File? = null
+
+    @Volatile
+    private var currentVersionLabel: String = ""
 
     @Volatile
     private var crashHandlerInstalled = false
@@ -57,24 +61,37 @@ object DiagnosticLogBus {
     @Volatile
     var onNextKeyCaptured: ((keyCode: Int, keyName: String) -> Unit)? = null
 
-    fun init(context: Context) {
-        initWithDirectory(context.applicationContext.filesDir)
+    fun init(context: Context, appVersionLabel: String = "") {
+        initWithDirectory(context.applicationContext.filesDir, appVersionLabel)
     }
 
-    internal fun initWithDirectory(dir: File) {
+    internal fun initWithDirectory(dir: File, appVersionLabel: String = "") {
         synchronized(this) {
             dir.mkdirs()
             storageDir = dir
+            if (appVersionLabel.isNotBlank()) {
+                currentVersionLabel = appVersionLabel
+            }
 
             val traceFile = File(dir, TRACE_FILE_NAME)
             if (_logs.value.isEmpty() && traceFile.exists()) {
                 runCatching {
-                    val loaded = traceFile.readLines(Charsets.UTF_8)
-                        .filter { it.isNotBlank() }
-                        .map { redactIdentifiers(it) }
-                        .takeLast(MAX_LOG_LINES)
-                    if (loaded.isNotEmpty()) {
-                        _logs.value = loaded
+                    val rawLines = traceFile.readLines(Charsets.UTF_8).filter { it.isNotBlank() }
+                    val fileVersion = rawLines.firstOrNull()?.takeIf { it.startsWith(VERSION_HEADER_PREFIX) }
+                        ?.removePrefix(VERSION_HEADER_PREFIX)
+                    if (appVersionLabel.isNotBlank() && fileVersion != null && fileVersion != appVersionLabel) {
+                        // Archive old-version routine trace so copied logs stay clean for the new version
+                        val archive = File(dir, "logiswitch_trace_prev.log")
+                        runCatching { traceFile.copyTo(archive, overwrite = true) }
+                        traceFile.delete()
+                    } else {
+                        val loaded = rawLines
+                            .filterNot { it.startsWith(VERSION_HEADER_PREFIX) }
+                            .map { redactIdentifiers(it) }
+                            .takeLast(MAX_LOG_LINES)
+                        if (loaded.isNotEmpty()) {
+                            _logs.value = loaded
+                        }
                     }
                 }
             }
@@ -93,7 +110,7 @@ object DiagnosticLogBus {
 
     fun installCrashHandler(context: Context, appVersionLabel: String) {
         val dir = context.applicationContext.filesDir
-        initWithDirectory(dir)
+        initWithDirectory(dir, appVersionLabel)
         synchronized(this) {
             if (crashHandlerInstalled) return
             val previous = Thread.getDefaultUncaughtExceptionHandler()
@@ -214,7 +231,8 @@ object DiagnosticLogBus {
         val dir = storageDir ?: return
         runCatching {
             val file = File(dir, TRACE_FILE_NAME)
-            val content = lines.takeLast(MAX_PERSISTED_LINES).joinToString("\n")
+            val header = if (currentVersionLabel.isNotBlank()) "$VERSION_HEADER_PREFIX$currentVersionLabel\n" else ""
+            val content = header + lines.takeLast(MAX_PERSISTED_LINES).joinToString("\n")
             FileOutputStream(file, false).use { fos ->
                 fos.write(content.toByteArray(Charsets.UTF_8))
                 fos.flush()

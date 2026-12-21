@@ -28,6 +28,19 @@ object HidppFeatureId {
     const val CHANGE_HOST = 0x1814
     const val HOSTS_INFO = 0x1815
     const val REPROG_CONTROLS_V4 = 0x1B04
+    const val WIRELESS_DEVICE_STATUS = 0x1D4B
+}
+
+/**
+ * Wire framing modes for BLE HID++ transports.
+ * - BLE_18B: Logitech Vendor BLE++ (00010001): omits ReportID (0x11) and DeviceIndex (0xFF) -> 18 bytes [featIdx, funcSw, 16B params]
+ * - LONG_20B: Standard 20-byte Long HID++ report [0x11, devIdx, featIdx, funcSw, 16B params]
+ * - BODY_19B: HOGP Report without ReportID -> 19 bytes [devIdx, featIdx, funcSw, 16B params]
+ */
+enum class BleWireFraming(val byteLength: Int, val label: String) {
+    BLE_18B(18, "18B(BLE++ ReportID+DevIdx 제외)"),
+    LONG_20B(20, "20B(ReportID+DevIdx 포함)"),
+    BODY_19B(19, "19B(ReportID 제외)")
 }
 
 /**
@@ -115,6 +128,25 @@ data class HidppPacket(
     fun toBytesWithoutReportId(): ByteArray {
         val full = toBytes()
         return full.copyOfRange(1, full.size)
+    }
+
+    /**
+     * Returns 18-byte Logitech Vendor BLE++ frame excluding both Report ID (0x11) and Device Index (0xFF):
+     * [featureIndex, (functionId << 4) | softwareId, payload[0..15]].
+     */
+    fun toBytesBle18(): ByteArray {
+        val out = ByteArray(18)
+        out[0] = (featureIndex and 0xFF).toByte()
+        out[1] = (((functionId and 0x0F) shl 4) or (softwareId and 0x0F)).toByte()
+        val copyLen = minOf(payload.size, 16)
+        payload.copyInto(out, destinationOffset = 2, startIndex = 0, endIndex = copyLen)
+        return out
+    }
+
+    fun toBytesForFraming(framing: BleWireFraming): ByteArray = when (framing) {
+        BleWireFraming.BLE_18B -> toBytesBle18()
+        BleWireFraming.LONG_20B -> toBytes()
+        BleWireFraming.BODY_19B -> toBytesWithoutReportId()
     }
 
     fun isHidpp20Error(): Boolean = featureIndex == ERROR_FEATURE_INDEX_20
@@ -225,6 +257,42 @@ data class HidppPacket(
             full[0] = reportType.reportId
             bodyWithoutReportId.copyInto(full, destinationOffset = 1, startIndex = 0, endIndex = expectedBody)
             return decode(full)
+        }
+
+        /**
+         * Decodes an 18-byte Logitech Vendor BLE++ frame ([featureIdx, funcSw, 16B params])
+         * by normalizing it into a standard LONG HidppPacket with [deviceIndex] (default 0xFF).
+         */
+        fun decodeBle18(raw18: ByteArray, deviceIndex: Int = DIRECT_DEVICE_INDEX): Result<HidppPacket> {
+            if (raw18.size < 18) {
+                return Result.failure(
+                    IllegalArgumentException("BLE18 packet too short: expected >=18, got ${raw18.size}")
+                )
+            }
+            val full = ByteArray(20)
+            full[0] = ReportType.LONG.reportId
+            full[1] = (deviceIndex and 0xFF).toByte()
+            raw18.copyInto(full, destinationOffset = 2, startIndex = 0, endIndex = 18)
+            return decode(full)
+        }
+
+        /**
+         * Auto-decodes incoming BLE/USB HID++ frames across 18B (BLE++), 19B (HOGP Long),
+         * 6B (HOGP Short), 20B (Long 0x11), and 7B (Short 0x10).
+         */
+        fun decodeAuto(raw: ByteArray, defaultDeviceIndex: Int = DIRECT_DEVICE_INDEX): Result<HidppPacket> {
+            return when (raw.size) {
+                18 -> decodeBle18(raw, defaultDeviceIndex)
+                19 -> decodeWithoutReportId(ReportType.LONG, raw)
+                6 -> decodeWithoutReportId(ReportType.SHORT, raw)
+                else -> decode(raw).recoverCatching {
+                    if (raw.size >= 18) {
+                        decodeBle18(raw, defaultDeviceIndex).getOrThrow()
+                    } else {
+                        throw it
+                    }
+                }
+            }
         }
 
         fun short(

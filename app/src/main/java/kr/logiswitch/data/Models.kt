@@ -16,11 +16,12 @@ enum class DeviceRole(val labelKo: String) {
     OTHER("입력 기기")
 }
 
-enum class HidppControlCapability {
-    UNKNOWN,
-    AVAILABLE_USB,
-    AVAILABLE_BLE,
-    BLOCKED_BY_ANDROID_BLE
+enum class HidppControlCapability(val labelKo: String) {
+    UNKNOWN("미확인"),
+    AVAILABLE_USB("USB-C HID++"),
+    BLE_VENDOR_HIDPP("BLE Vendor HID++"),
+    AVAILABLE_BLE("BLE HID++"),
+    BLOCKED_BY_ANDROID_BLE("BLE HID++ 미노출")
 }
 
 data class SwitchExecutionFeedback(
@@ -128,15 +129,45 @@ enum class MappedAction(val key: String, val labelKo: String) {
 data class RemappableButtonSpec(
     val keyCode: Int,
     val labelKo: String,
-    val hint: String
+    val hint: String,
+    val hidppCid: Int? = null
 )
 
 object DefaultRemappableButtons {
+    // MX Master 4 physical layout: dedicated Gesture button above Forward/Back + Haptic Actions Ring on thumb rest
+    const val VIRTUAL_KEYCODE_TOP_GESTURE = -1001 // Represented via HID++ 0x1B04 CID on MX Master 4
+
     val primaryMouseButtons: List<RemappableButtonSpec> = listOf(
-        RemappableButtonSpec(KeyEvent.KEYCODE_FORWARD, "사이드 앞 버튼", "마우스 왼쪽 앞 버튼"),
-        RemappableButtonSpec(KeyEvent.KEYCODE_BACK, "사이드 뒤 버튼", "마우스 왼쪽 뒤 버튼"),
-        RemappableButtonSpec(KeyEvent.KEYCODE_BUTTON_THUMBL, "엄지(제스처) 버튼", "엄지 받침 하단 버튼"),
-        RemappableButtonSpec(KeyEvent.KEYCODE_BUTTON_3, "가운데 휠 클릭", "스크롤 휠 버튼 클릭")
+        RemappableButtonSpec(
+            keyCode = VIRTUAL_KEYCODE_TOP_GESTURE,
+            labelKo = "제스처 버튼 (앞·뒤 키 위)",
+            hint = "MX Master 4 좌측 상단 제스처 키 · HID++ 직접 감지",
+            hidppCid = 0x00C4 // Default fallback CID; dynamically matched when 0x1B04 is queried
+        ),
+        RemappableButtonSpec(
+            keyCode = KeyEvent.KEYCODE_FORWARD,
+            labelKo = "사이드 앞 버튼",
+            hint = "마우스 왼쪽 앞 버튼 · HID++ / Android 키",
+            hidppCid = 0x0056
+        ),
+        RemappableButtonSpec(
+            keyCode = KeyEvent.KEYCODE_BACK,
+            labelKo = "사이드 뒤 버튼",
+            hint = "마우스 왼쪽 뒤 버튼 · HID++ / Android 키",
+            hidppCid = 0x0053
+        ),
+        RemappableButtonSpec(
+            keyCode = KeyEvent.KEYCODE_BUTTON_THUMBL,
+            labelKo = "엄지 패널 (Actions Ring)",
+            hint = "엄지 받침대 햅틱/제스처 패널 · HID++ 직접 감지",
+            hidppCid = 0x00C3
+        ),
+        RemappableButtonSpec(
+            keyCode = KeyEvent.KEYCODE_BUTTON_3,
+            labelKo = "가운데 휠 클릭",
+            hint = "스크롤 휠 버튼 클릭 · HID++ / Android 키",
+            hidppCid = 0x0052
+        )
     )
 
     val presets: List<RemappableButtonSpec> = primaryMouseButtons + listOf(
@@ -146,6 +177,15 @@ object DefaultRemappableButtons {
         RemappableButtonSpec(KeyEvent.KEYCODE_APP_SWITCH, "앱 전환 키", "앱 전환 보조 입력"),
         RemappableButtonSpec(KeyEvent.KEYCODE_SEARCH, "검색 / 액션 키", "검색 보조 입력")
     )
+
+    fun motionButtonToKeyCode(actionButton: Int): Int? = when (actionButton) {
+        android.view.MotionEvent.BUTTON_FORWARD -> KeyEvent.KEYCODE_FORWARD
+        android.view.MotionEvent.BUTTON_BACK -> KeyEvent.KEYCODE_BACK
+        android.view.MotionEvent.BUTTON_TERTIARY -> KeyEvent.KEYCODE_BUTTON_3
+        android.view.MotionEvent.BUTTON_STYLUS_PRIMARY -> KeyEvent.KEYCODE_BUTTON_1
+        android.view.MotionEvent.BUTTON_STYLUS_SECONDARY -> KeyEvent.KEYCODE_BUTTON_2
+        else -> null
+    }
 }
 
 data class InputEventEntry(

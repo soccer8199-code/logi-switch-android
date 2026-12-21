@@ -100,6 +100,46 @@ class AppPreferences(context: Context) {
         prefs.edit().putStringSet(KEY_CUSTOM_KEYCODES, updated).apply()
     }
 
+    // --- HID++ 0x1B04 CID Button Remapping ---
+    fun getCidAction(cid: Int): MappedAction {
+        val raw = prefs.getString("$KEY_CID_PREFIX$cid", null)
+        return MappedAction.fromKey(raw)
+    }
+
+    fun setCidAction(cid: Int, action: MappedAction) {
+        prefs.edit().putString("$KEY_CID_PREFIX$cid", action.key).apply()
+        if (action != MappedAction.NONE) {
+            addKnownCid(cid)
+        }
+    }
+
+    fun getKnownCids(): Set<Int> {
+        return prefs.getStringSet(KEY_KNOWN_CIDS, emptySet())
+            ?.mapNotNull { it.toIntOrNull() }
+            ?.toSet()
+            ?: emptySet()
+    }
+
+    fun addKnownCid(cid: Int) {
+        val updated = getKnownCids().map { it.toString() }.toMutableSet()
+        updated.add(cid.toString())
+        prefs.edit().putStringSet(KEY_KNOWN_CIDS, updated).apply()
+    }
+
+    fun getAllMappedCids(): Map<Int, MappedAction> {
+        val result = LinkedHashMap<Int, MappedAction>()
+        for ((k, v) in prefs.all) {
+            if (k.startsWith(KEY_CID_PREFIX)) {
+                val cid = k.removePrefix(KEY_CID_PREFIX).toIntOrNull() ?: continue
+                val act = MappedAction.fromKey(v as? String)
+                if (act != MappedAction.NONE) {
+                    result[cid] = act
+                }
+            }
+        }
+        return result
+    }
+
     // --- External BT Keyboard Follow Trigger ---
     var followKeyboardEnabled: Boolean
         get() = prefs.getBoolean(KEY_FOLLOW_ENABLED, false)
@@ -142,6 +182,8 @@ class AppPreferences(context: Context) {
         private const val KEY_REMAP_GROUP_SWITCH = "remap_group_switch"
         private const val KEY_BUTTON_PREFIX = "btn_map_"
         private const val KEY_CUSTOM_KEYCODES = "custom_keycodes"
+        private const val KEY_CID_PREFIX = "cid_map_"
+        private const val KEY_KNOWN_CIDS = "known_cids"
         private const val KEY_FOLLOW_ENABLED = "follow_enabled"
         private const val KEY_FOLLOW_KB_ADDR = "follow_kb_addr"
         private const val KEY_FOLLOW_KB_NAME = "follow_kb_name"

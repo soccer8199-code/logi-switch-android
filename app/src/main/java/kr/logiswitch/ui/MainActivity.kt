@@ -19,6 +19,7 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -84,6 +85,7 @@ import kr.logiswitch.data.SwitchExecutionFeedback
 import kr.logiswitch.service.LogiSwitchAccessibilityService
 import kr.logiswitch.transport.BleHidppTransport
 import kr.logiswitch.transport.DeviceDiscoveryManager
+import kr.logiswitch.transport.HidppLiveButtonManager
 import kr.logiswitch.transport.SwitchCoordinator
 import kr.logiswitch.transport.UsbHidppTransport
 import kr.logiswitch.ui.screens.ButtonsScreen
@@ -123,7 +125,9 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
     private var remapEnabled by mutableStateOf(true)
     private var isCapturingKey by mutableStateOf(false)
     private var buttonActions by mutableStateOf<Map<Int, MappedAction>>(emptyMap())
+    private var cidActions by mutableStateOf<Map<Int, MappedAction>>(emptyMap())
     private var customKeyCodes by mutableStateOf<Set<Int>>(emptySet())
+    private var knownCids by mutableStateOf<Set<Int>>(emptySet())
 
     private var updateState by mutableStateOf(UpdateUiState())
     private var pendingInstallApk: File? = null
@@ -179,8 +183,10 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
             }
             if (dev != null) {
                 when (action) {
-                    BluetoothDevice.ACTION_ACL_CONNECTED ->
+                    BluetoothDevice.ACTION_ACL_CONNECTED -> {
                         DeviceDiscoveryManager.onAclConnectionChanged(dev.address, true)
+                        HidppLiveButtonManager.syncIfNeeded(this@MainActivity, dev.address)
+                    }
                     BluetoothDevice.ACTION_ACL_DISCONNECTED ->
                         DeviceDiscoveryManager.onAclConnectionChanged(dev.address, false)
                 }
@@ -192,8 +198,9 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        DiagnosticLogBus.init(this)
-        DiagnosticLogBus.installCrashHandler(this, "v${BuildConfig.VERSION_NAME}(${BuildConfig.VERSION_CODE})")
+        val versionTag = "v${BuildConfig.VERSION_NAME}(${BuildConfig.VERSION_CODE})"
+        DiagnosticLogBus.init(this, versionTag)
+        DiagnosticLogBus.installCrashHandler(this, versionTag)
         prefs = AppPreferences(this)
         coordinator = SwitchCoordinator(this)
         inputManager = getSystemService(Context.INPUT_SERVICE) as InputManager
@@ -258,7 +265,33 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
     override fun onInputDeviceRemoved(deviceId: Int) = refreshDevicesAsync()
     override fun onInputDeviceChanged(deviceId: Int) = refreshDevicesAsync()
 
+    override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
+        if (ev.actionMasked == MotionEvent.ACTION_BUTTON_PRESS) {
+            val mappedKey = DefaultRemappableButtons.motionButtonToKeyCode(ev.actionButton)
+            if (isCapturingKey && mappedKey != null) {
+                val keyName = KeyEvent.keyCodeToString(mappedKey)
+                DiagnosticLogBus.recordInput(
+                    kind = "MOTION",
+                    codeLabel = "BUTTON(${ev.actionButton})->$keyName",
+                    detail = "btnState=0x${ev.buttonState.toString(16)}",
+                    deviceName = ev.device?.name ?: "Mouse"
+                )
+                completeCapturedKey(mappedKey, keyName)
+                return true
+            }
+        }
+        return super.dispatchGenericMotionEvent(ev)
+    }
+
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (isCapturingKey && !kr.logiswitch.service.KeyRemapRouter.isPrintableTextKey(event.keyCode)) {
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                val keyName = KeyEvent.keyCodeToString(event.keyCode)
+                completeCapturedKey(event.keyCode, keyName)
+            }
+            // Consume DOWN & UP (including KEYCODE_BACK/FORWARD) so auto-detect never exits prematurely
+            return true
+        }
         if (!checkAccessibilityEnabled() && !kr.logiswitch.service.KeyRemapRouter.isPrintableTextKey(event.keyCode)) {
             val devName = event.device?.name ?: "InApp"
             DiagnosticLogBus.recordInput(
@@ -277,6 +310,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
         val inputEvents by DiagnosticLogBus.inputEvents.collectAsState()
         val lastCrash by DiagnosticLogBus.lastCrashSummary.collectAsState()
         val a11yLive by DiagnosticLogBus.accessibilityActive.collectAsState()
+        val hidppLiveConnected by HidppLiveButtonManager.liveConnected.collectAsState()
         val a11yActive = isAccessibilityEnabled || a11yLive
 
         Scaffold(
@@ -368,16 +402,35 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                     remapEnabled = remapEnabled,
                     isAccessibilityEnabled = a11yActive,
                     isCapturingKey = isCapturingKey,
+                    hidppLiveConnected = hidppLiveConnected,
                     channelNames = channelNames,
                     buttonActions = buttonActions,
+                    cidActions = cidActions,
                     customKeyCodes = customKeyCodes,
+                    knownCids = knownCids,
                     onToggleRemapEnabled = { enabled ->
                         prefs.remapEnabled = enabled
                         remapEnabled = enabled
+                        if (enabled) {
+                            HidppLiveButtonManager.syncIfNeeded(this, findConnectedLogiBleAddress())
+                        } else {
+                            HidppLiveButtonManager.closeSession()
+                        }
                     },
                     onOpenAccessibilitySettings = { openAccessibilitySettings() },
-                    onSelectButtonAction = { keyCode, action ->
-                        prefs.setButtonAction(keyCode, action)
+                    onSelectButtonAction = { keyCode, cid, action ->
+                        if (keyCode > 0) {
+                            prefs.setButtonAction(keyCode, action)
+                        }
+                        if (cid != null) {
+                            prefs.setCidAction(cid, action)
+                            HidppLiveButtonManager.syncIfNeeded(this, findConnectedLogiBleAddress())
+                        }
+                        reloadButtonActions()
+                    },
+                    onSelectCidAction = { cid, action ->
+                        prefs.setCidAction(cid, action)
+                        HidppLiveButtonManager.syncIfNeeded(this, findConnectedLogiBleAddress())
                         reloadButtonActions()
                     },
                     onStartCaptureKey = { startCustomKeyCapture() },
@@ -660,6 +713,23 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
         customKeyCodes = customs
         val allCodes = (DefaultRemappableButtons.presets.map { it.keyCode } + customs).distinct()
         buttonActions = allCodes.associateWith { prefs.getButtonAction(it) }
+
+        val cids = (DefaultRemappableButtons.primaryMouseButtons.mapNotNull { it.hidppCid } + prefs.getKnownCids()).toSet()
+        knownCids = cids
+        cidActions = cids.associateWith { prefs.getCidAction(it) }
+    }
+
+    private fun findConnectedLogiBleAddress(): String? {
+        return snapshot.connectedPeripherals.firstOrNull { it.isLogitech && !it.bleAddress.isNullOrBlank() }?.bleAddress
+    }
+
+    private fun completeCapturedKey(keyCode: Int, keyName: String) {
+        isCapturingKey = false
+        DiagnosticLogBus.onNextKeyCaptured = null
+        HidppLiveButtonManager.stopCidCapture()
+        prefs.addCustomKeyCode(keyCode)
+        reloadButtonActions()
+        Toast.makeText(this, "버튼 감지됨: $keyName", Toast.LENGTH_SHORT).show()
     }
 
     private fun refreshDevicesAsync() {
@@ -725,25 +795,37 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
     }
 
     private fun startCustomKeyCapture() {
-        if (!checkAccessibilityEnabled() && !DiagnosticLogBus.accessibilityActive.value) {
-            Toast.makeText(this, "먼저 접근성에서 LogiSwitch를 켜주세요", Toast.LENGTH_SHORT).show()
-            openAccessibilitySettings()
-            return
-        }
         isCapturingKey = true
+        // 1) Accessibility KeyEvent capture
         DiagnosticLogBus.onNextKeyCaptured = { keyCode, keyName ->
             runOnUiThread {
-                isCapturingKey = false
-                prefs.addCustomKeyCode(keyCode)
-                reloadButtonActions()
-                Toast.makeText(this, "버튼 감지됨: $keyName", Toast.LENGTH_SHORT).show()
+                if (isCapturingKey) {
+                    completeCapturedKey(keyCode, keyName)
+                }
             }
         }
+        // 2) HID++ 0x1B04 direct CID capture (captures MX Master 4 top Gesture & Actions Ring!)
+        val logiBleAddr = findConnectedLogiBleAddress()
+        if (logiBleAddr != null) {
+            HidppLiveButtonManager.startCidCapture(this, logiBleAddr) { cid ->
+                runOnUiThread {
+                    if (isCapturingKey) {
+                        isCapturingKey = false
+                        DiagnosticLogBus.onNextKeyCaptured = null
+                        prefs.addKnownCid(cid)
+                        reloadButtonActions()
+                        Toast.makeText(this, "HID++ 버튼 감지됨: 0x%04X".format(cid), Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        }
+        // 3) Activity dispatchGenericMotionEvent + dispatchKeyEvent active while isCapturingKey == true
     }
 
     private fun cancelCustomKeyCapture() {
         isCapturingKey = false
         DiagnosticLogBus.onNextKeyCaptured = null
+        HidppLiveButtonManager.stopCidCapture()
     }
 
     private fun checkForUpdates(silent: Boolean) {
@@ -858,10 +940,12 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
             appendLine("연결된 외부 기기: ${snapshot.connectedPeripherals.joinToString { "${it.displayName}(${it.transportKind.shortBadge})" }.ifEmpty { "없음" }}")
             appendLine("커버/내장 입력장치: ${snapshot.coverAndTouchpadDevices.joinToString { it.displayName }.ifEmpty { "없음" }}")
             appendLine("대기 중 기기: ${snapshot.disconnectedPeripherals.joinToString { it.displayName }.ifEmpty { "없음" }}")
-            val activeMappings = buttonActions.filterValues { it != MappedAction.NONE }
+            val activeKeyMappings = buttonActions.filterValues { it != MappedAction.NONE }
                 .entries.joinToString { (code, act) -> "${KeyEvent.keyCodeToString(code)}->${act.key}" }
-                .ifEmpty { "없음" }
-            appendLine("버튼 매핑: 활성=${prefs.remapEnabled}, 접근성=${checkAccessibilityEnabled() || DiagnosticLogBus.accessibilityActive.value}, 지정=[$activeMappings]")
+            val activeCidMappings = cidActions.filterValues { it != MappedAction.NONE }
+                .entries.joinToString { (cid, act) -> "CID(0x%04X)->${act.key}".format(cid) }
+            val combinedMappings = listOf(activeKeyMappings, activeCidMappings).filter { it.isNotBlank() }.joinToString(", ").ifEmpty { "없음" }
+            appendLine("버튼 매핑: 활성=${prefs.remapEnabled}, 접근성=${checkAccessibilityEnabled() || DiagnosticLogBus.accessibilityActive.value}, 지정=[$combinedMappings]")
             val crash = DiagnosticLogBus.lastCrashSummary.value
             if (!crash.isNullOrBlank()) {
                 appendLine()
