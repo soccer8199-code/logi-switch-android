@@ -80,6 +80,7 @@ fun DevicesScreen(
     followKeyboardEnabled: Boolean,
     followKeyboardName: String,
     followTargetHostIndex: Int?,
+    lastFollowStatus: String?,
     groupSwitchMode: Boolean,
     onRefreshDevices: () -> Unit,
     onUpdateIconClick: () -> Unit,
@@ -92,6 +93,7 @@ fun DevicesScreen(
     onToggleFollowKeyboard: (Boolean) -> Unit,
     onPickFollowKeyboard: () -> Unit,
     onSelectFollowTargetHost: (Int) -> Unit,
+    onTestFollowSwitch: () -> Unit,
     onToggleGroupSwitchMode: (Boolean) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -243,18 +245,23 @@ fun DevicesScreen(
             }
         }
 
-        // 6. Keyboard Sync Card (Honest trigger/direction/limit + auto-disable when BLE HID++ blocked)
+        // 6. Keyboard Sync Card (Real-time connection status + 1/2/3/Cycle + Test button)
         item {
+            val watchedKeyboardConnected = snapshot.connectedPeripherals.any { dev ->
+                dev.displayName.equals(followKeyboardName, ignoreCase = true)
+            }
             KeyboardSyncCard(
                 channelNames = channelNames,
-                hidppCapability = hidppCapability,
                 followKeyboardEnabled = followKeyboardEnabled,
                 followKeyboardName = followKeyboardName,
+                watchedKeyboardConnected = watchedKeyboardConnected,
                 followTargetHostIndex = followTargetHostIndex,
+                lastFollowStatus = lastFollowStatus,
                 groupSwitchMode = groupSwitchMode,
                 onToggleFollowKeyboard = onToggleFollowKeyboard,
                 onPickFollowKeyboard = onPickFollowKeyboard,
                 onSelectFollowTargetHost = onSelectFollowTargetHost,
+                onTestFollowSwitch = onTestFollowSwitch,
                 onToggleGroupSwitchMode = onToggleGroupSwitchMode
             )
         }
@@ -778,18 +785,18 @@ private fun PeripheralStatusCard(
 @Composable
 private fun KeyboardSyncCard(
     channelNames: List<String>,
-    hidppCapability: HidppControlCapability,
     followKeyboardEnabled: Boolean,
     followKeyboardName: String,
+    watchedKeyboardConnected: Boolean,
     followTargetHostIndex: Int?,
+    lastFollowStatus: String?,
     groupSwitchMode: Boolean,
     onToggleFollowKeyboard: (Boolean) -> Unit,
     onPickFollowKeyboard: () -> Unit,
     onSelectFollowTargetHost: (Int) -> Unit,
+    onTestFollowSwitch: () -> Unit,
     onToggleGroupSwitchMode: (Boolean) -> Unit
 ) {
-    val bleBlocked = hidppCapability == HidppControlCapability.BLOCKED_BY_ANDROID_BLE
-
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -814,24 +821,28 @@ private fun KeyboardSyncCard(
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = "한무무 키보드 따라가기",
-                    color = if (bleBlocked) LogiColors.TextMuted else LogiColors.TextPrimary,
+                    color = LogiColors.TextPrimary,
                     fontSize = 15.sp,
                     fontWeight = FontWeight.SemiBold
                 )
+                val connTag = if (followKeyboardName != "선택된 키보드 없음") {
+                    if (watchedKeyboardConnected) "● 연결됨" else "○ 대기 중"
+                } else {
+                    ""
+                }
                 Text(
-                    text = when {
-                        bleBlocked -> "비활성: BLE GATT에서 HID++ 특성이 노출되지 않아 자동 전환 불가"
-                        followKeyboardEnabled -> "감시 중: $followKeyboardName · 이 기기에서 끊길 때 지정 채널로 전환"
-                        else -> "트리거: 키보드가 이 기기에서 끊길 때 → 지정한 다른 채널로 전환 시도 (단방향)"
+                    text = if (followKeyboardEnabled) {
+                        "감시 중: $followKeyboardName $connTag · 이 기기에서 끊길 때 마우스 전환".trim()
+                    } else {
+                        "키보드가 이 기기에서 끊기면 → 마우스를 지정 채널로 자동 전환"
                     },
-                    color = if (bleBlocked) LogiColors.Amber else LogiColors.TextSecondary,
+                    color = if (followKeyboardEnabled && watchedKeyboardConnected) LogiColors.Mint else LogiColors.TextSecondary,
                     fontSize = 12.sp,
                     lineHeight = 16.sp
                 )
             }
             Switch(
-                checked = !bleBlocked && followKeyboardEnabled,
-                enabled = !bleBlocked,
+                checked = followKeyboardEnabled,
                 onCheckedChange = onToggleFollowKeyboard,
                 colors = SwitchDefaults.colors(
                     checkedThumbColor = Color(0xFF061620),
@@ -842,13 +853,19 @@ private fun KeyboardSyncCard(
             )
         }
 
-        // Compact target channel chips (1 / 2 / 3) — NO arbitrary default highlight when null!
+        // Target channel chips: 1 / 2 / 3 / 순환
         Row(
-            modifier = Modifier.fillMaxWidth().alpha(if (bleBlocked) 0.5f else 1f),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            for (idx in 0..2) {
+            val targets = listOf(
+                0 to "1 ${channelNames.getOrElse(0) { "" }}".trim(),
+                1 to "2 ${channelNames.getOrElse(1) { "" }}".trim(),
+                2 to "3 ${channelNames.getOrElse(2) { "" }}".trim(),
+                kr.logiswitch.data.AppPreferences.FOLLOW_TARGET_CYCLE to "순환"
+            )
+            for ((idx, label) in targets) {
                 val selected = followTargetHostIndex == idx
                 Box(
                     modifier = Modifier
@@ -860,12 +877,12 @@ private fun KeyboardSyncCard(
                             if (selected) LogiColors.Cyan else LogiColors.Border,
                             RoundedCornerShape(10.dp)
                         )
-                        .clickable(enabled = !bleBlocked) { onSelectFollowTargetHost(idx) }
-                        .padding(vertical = 8.dp, horizontal = 6.dp),
+                        .clickable { onSelectFollowTargetHost(idx) }
+                        .padding(vertical = 8.dp, horizontal = 4.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        text = "${idx + 1} ${channelNames.getOrElse(idx) { "" }}",
+                        text = label,
                         color = if (selected) LogiColors.Cyan else LogiColors.TextSecondary,
                         fontSize = 11.sp,
                         fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
@@ -874,22 +891,56 @@ private fun KeyboardSyncCard(
                     )
                 }
             }
+        }
+
+        // Secondary action row: Keyboard picker + Test Follow Switch Now
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
             Box(
                 modifier = Modifier
+                    .weight(1f)
                     .clip(RoundedCornerShape(10.dp))
                     .background(LogiColors.Elevated)
                     .border(1.dp, LogiColors.Border, RoundedCornerShape(10.dp))
-                    .clickable(enabled = !bleBlocked, onClick = onPickFollowKeyboard)
-                    .padding(vertical = 8.dp, horizontal = 10.dp),
+                    .clickable(onClick = onPickFollowKeyboard)
+                    .padding(vertical = 9.dp, horizontal = 10.dp),
                 contentAlignment = Alignment.Center
             ) {
                 Text(
                     text = "키보드 선택",
                     color = LogiColors.TextPrimary,
-                    fontSize = 11.sp,
+                    fontSize = 12.sp,
                     fontWeight = FontWeight.Medium
                 )
             }
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(LogiColors.Cyan.copy(alpha = 0.14f))
+                    .border(1.dp, LogiColors.Cyan.copy(alpha = 0.55f), RoundedCornerShape(10.dp))
+                    .clickable(onClick = onTestFollowSwitch)
+                    .padding(vertical = 9.dp, horizontal = 10.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "전환 동작 지금 테스트",
+                    color = LogiColors.Cyan,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+        }
+
+        if (!lastFollowStatus.isNullOrBlank()) {
+            Text(
+                text = "최근 감지: $lastFollowStatus",
+                color = LogiColors.TextMuted,
+                fontSize = 11.sp,
+                lineHeight = 15.sp
+            )
         }
 
         HorizontalDivider(color = LogiColors.Border, thickness = 1.dp)
@@ -902,7 +953,7 @@ private fun KeyboardSyncCard(
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = "로지텍 키보드 동시 전환",
-                    color = if (bleBlocked) LogiColors.TextMuted else LogiColors.TextPrimary,
+                    color = LogiColors.TextPrimary,
                     fontSize = 15.sp,
                     fontWeight = FontWeight.SemiBold
                 )
@@ -913,8 +964,7 @@ private fun KeyboardSyncCard(
                 )
             }
             Switch(
-                checked = !bleBlocked && groupSwitchMode,
-                enabled = !bleBlocked,
+                checked = groupSwitchMode,
                 onCheckedChange = onToggleGroupSwitchMode,
                 colors = SwitchDefaults.colors(
                     checkedThumbColor = Color(0xFF061620),

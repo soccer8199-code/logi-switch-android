@@ -172,14 +172,17 @@ class AppPreferences(context: Context) {
         get() = prefs.getString(KEY_FOLLOW_KB_NAME, "선택된 키보드 없음") ?: "선택된 키보드 없음"
         set(value) = prefs.edit().putString(KEY_FOLLOW_KB_NAME, value).apply()
 
-    /** Explicit target host channel (0..2) to switch to when watched keyboard disconnects; null if unset. */
+    /**
+     * Explicit target host channel (0..2) or FOLLOW_TARGET_CYCLE (3) to switch to when watched keyboard disconnects;
+     * null if unset.
+     */
     var followTargetHostIndex: Int?
         get() {
             val v = prefs.getInt(KEY_FOLLOW_TARGET_HOST_V2, -1)
-            return if (v in 0..2) v else null
+            return if (v in 0..FOLLOW_TARGET_CYCLE) v else null
         }
         set(value) {
-            val stored = if (value != null && value in 0..2) value else -1
+            val stored = if (value != null && value in 0..FOLLOW_TARGET_CYCLE) value else -1
             prefs.edit().putInt(KEY_FOLLOW_TARGET_HOST_V2, stored).apply()
         }
 
@@ -188,6 +191,7 @@ class AppPreferences(context: Context) {
         set(value) = prefs.edit().putLong(KEY_FOLLOW_DEBOUNCE_MS, value.coerceIn(300L, 10000L)).apply()
 
     companion object {
+        const val FOLLOW_TARGET_CYCLE = 3
         val DEFAULT_CHANNEL_NAMES = listOf("채널 1", "채널 2", "채널 3")
 
         private const val PREFS_NAME = "logiswitch_prefs"

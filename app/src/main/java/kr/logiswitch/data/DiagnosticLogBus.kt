@@ -55,6 +55,9 @@ object DiagnosticLogBus {
     private val _lastCrashSummary = MutableStateFlow<String?>(null)
     val lastCrashSummary: StateFlow<String?> = _lastCrashSummary.asStateFlow()
 
+    private val _lastFollowStatus = MutableStateFlow<String?>(null)
+    val lastFollowStatus: StateFlow<String?> = _lastFollowStatus.asStateFlow()
+
     private val _accessibilityActive = MutableStateFlow(false)
     val accessibilityActive: StateFlow<Boolean> = _accessibilityActive.asStateFlow()
 
@@ -221,6 +224,10 @@ object DiagnosticLogBus {
 
     fun setLastSwitchTrace(trace: String?) {
         _lastSwitchTrace.value = trace?.let { redactIdentifiers(it) }
+    }
+
+    fun setLastFollowStatus(status: String?) {
+        _lastFollowStatus.value = status?.let { redactIdentifiers(it) }
     }
 
     fun setAccessibilityActive(active: Boolean) {

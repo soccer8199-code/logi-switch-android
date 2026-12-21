@@ -309,6 +309,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
         val logs by DiagnosticLogBus.logs.collectAsState()
         val inputEvents by DiagnosticLogBus.inputEvents.collectAsState()
         val lastCrash by DiagnosticLogBus.lastCrashSummary.collectAsState()
+        val lastFollowStatus by DiagnosticLogBus.lastFollowStatus.collectAsState()
         val a11yLive by DiagnosticLogBus.accessibilityActive.collectAsState()
         val hidppLiveConnected by HidppLiveButtonManager.liveConnected.collectAsState()
         val activeDivertedCids by HidppLiveButtonManager.activeDivertedCids.collectAsState()
@@ -362,6 +363,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                     followKeyboardEnabled = followKeyboardEnabled,
                     followKeyboardName = followKeyboardName,
                     followTargetHostIndex = followTargetHostIndex,
+                    lastFollowStatus = lastFollowStatus,
                     groupSwitchMode = groupSwitchMode,
                     onRefreshDevices = {
                         refreshDevicesAsync()
@@ -379,10 +381,11 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                     onCopyDiagnostics = { copyDiagnosticsToClipboard() },
                     onToggleFollowKeyboard = { enabled ->
                         if (enabled && followTargetHostIndex == null) {
-                            Toast.makeText(this, "먼저 키보드가 끊길 때 이동할 대상 채널(1·2·3)을 선택하세요", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(this, "먼저 키보드가 끊길 때 이동할 대상 채널(1·2·3 또는 순환)을 선택하세요", Toast.LENGTH_SHORT).show()
                         }
                         prefs.followKeyboardEnabled = enabled
                         followKeyboardEnabled = enabled
+                        DiagnosticLogBus.log("FOLLOW", "UI 설정 변경: 따라가기=${if (enabled) "ON" else "OFF"}, 감시=${prefs.followKeyboardName}, 목표=${prefs.followTargetHostIndex}")
                         if (enabled && prefs.followKeyboardAddress == null) {
                             showFollowKeyboardDialog = true
                         }
@@ -391,6 +394,16 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                     onSelectFollowTargetHost = { idx ->
                         prefs.followTargetHostIndex = idx
                         followTargetHostIndex = idx
+                        val label = if (idx == AppPreferences.FOLLOW_TARGET_CYCLE) "순환" else "${idx + 1}번"
+                        DiagnosticLogBus.log("FOLLOW", "UI 설정 변경: 따라가기 대상 채널=$label")
+                    },
+                    onTestFollowSwitch = {
+                        Toast.makeText(this, "따라가기 전환 동작 테스트 중...", Toast.LENGTH_SHORT).show()
+                        kr.logiswitch.service.FollowKeyboardController.testFollowSwitchNow(this) { ok, msg ->
+                            runOnUiThread {
+                                Toast.makeText(this, if (ok) "테스트 성공: $msg" else "테스트 결과: $msg", Toast.LENGTH_LONG).show()
+                            }
+                        }
                     },
                     onToggleGroupSwitchMode = { enabled ->
                         prefs.groupSwitchMode = enabled
@@ -788,12 +801,6 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                 hidppCapability = outcome.detectedCapability
                 if (outcome.report.successCount > 0) {
                     confirmedHostIndex = hostIndex
-                }
-                if (outcome.detectedCapability == HidppControlCapability.BLOCKED_BY_ANDROID_BLE) {
-                    if (prefs.followKeyboardEnabled) {
-                        prefs.followKeyboardEnabled = false
-                        followKeyboardEnabled = false
-                    }
                 }
             } catch (t: Throwable) {
                 val msg = "전환 실행 중 예기치 않은 오류(${t.javaClass.simpleName}): ${t.message}"

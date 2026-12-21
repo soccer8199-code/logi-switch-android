@@ -2,12 +2,17 @@ package kr.logiswitch.service
 
 import android.accessibilityservice.AccessibilityService
 import android.bluetooth.BluetoothDevice
+import android.content.Context
 import android.content.IntentFilter
+import android.hardware.input.InputManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.accessibility.AccessibilityEvent
 import androidx.core.content.ContextCompat
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -34,6 +39,52 @@ class LogiSwitchAccessibilityService : AccessibilityService() {
 
     private val dynamicAclReceiver = BluetoothFollowReceiver()
     private var aclReceiverRegistered = false
+
+    // InputManager listener for fast, reliable BLE keyboard disconnect detection (e.g., BT5.0Keyboard)
+    private var inputManager: InputManager? = null
+    private val cachedExternalKeyboards = ConcurrentHashMap<Int, String>()
+    private val inputDeviceListener = object : InputManager.InputDeviceListener {
+        override fun onInputDeviceAdded(deviceId: Int) {
+            val name = cacheIfExternalKeyboard(deviceId) ?: return
+            FollowKeyboardController.onKeyboardConnected(
+                context = this@LogiSwitchAccessibilityService,
+                source = "InputDeviceAdded",
+                eventAddress = null,
+                eventName = name
+            )
+        }
+
+        override fun onInputDeviceRemoved(deviceId: Int) {
+            val removedName = cachedExternalKeyboards.remove(deviceId) ?: return
+            FollowKeyboardController.onKeyboardDisconnected(
+                context = this@LogiSwitchAccessibilityService,
+                source = "InputDeviceRemoved",
+                eventAddress = null,
+                eventName = removedName
+            )
+        }
+
+        override fun onInputDeviceChanged(deviceId: Int) {
+            cacheIfExternalKeyboard(deviceId)
+        }
+    }
+
+    private fun cacheIfExternalKeyboard(deviceId: Int): String? {
+        val im = inputManager ?: return null
+        val dev = runCatching { im.getInputDevice(deviceId) }.getOrNull() ?: return null
+        if (dev.isVirtual) return null
+        val isExternal = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) dev.isExternal else (dev.vendorId != 0 || dev.productId != 0)
+        if (!isExternal) return null
+        val isKeyboard = dev.supportsSource(InputDevice.SOURCE_KEYBOARD) &&
+            dev.keyboardType == InputDevice.KEYBOARD_TYPE_ALPHABETIC
+        if (!isKeyboard) return null
+        val name = dev.name?.trim().orEmpty()
+        if (name.isEmpty() || kr.logiswitch.transport.DeviceDiscoveryManager.isCoverOrTouchpadName(name)) {
+            return null
+        }
+        cachedExternalKeyboards[deviceId] = name
+        return name
+    }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -99,10 +150,24 @@ class LogiSwitchAccessibilityService : AccessibilityService() {
                     IntentFilter().apply {
                         addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
                         addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
+                        addAction(BluetoothFollowReceiver.ACTION_HID_HOST_CONNECTION_STATE_CHANGED)
                     },
                     ContextCompat.RECEIVER_EXPORTED
                 )
                 aclReceiverRegistered = true
+            }
+        }
+
+        runCatching {
+            val im = getSystemService(Context.INPUT_SERVICE) as? InputManager
+            inputManager = im
+            if (im != null) {
+                im.inputDeviceIds.forEach { id -> cacheIfExternalKeyboard(id) }
+                im.registerInputDeviceListener(inputDeviceListener, Handler(Looper.getMainLooper()))
+                DiagnosticLogBus.log(
+                    "FOLLOW",
+                    "3중 키보드 이탈 감시 등록 완료 (InputDevice=${cachedExternalKeyboards.values.distinct().joinToString().ifEmpty { "없음" }}, 대상=${prefs.followKeyboardName}, 목표=${prefs.followTargetHostIndex?.let { if (it == AppPreferences.FOLLOW_TARGET_CYCLE) "순환" else "${it + 1}번" } ?: "미지정"})"
+                )
             }
         }
         DiagnosticLogBus.setAccessibilityActive(true)
@@ -133,6 +198,8 @@ class LogiSwitchAccessibilityService : AccessibilityService() {
             runCatching { unregisterReceiver(dynamicAclReceiver) }
             aclReceiverRegistered = false
         }
+        runCatching { inputManager?.unregisterInputDeviceListener(inputDeviceListener) }
+        cachedExternalKeyboards.clear()
         DiagnosticLogBus.setAccessibilityActive(false)
         kr.logiswitch.transport.HidppLiveButtonManager.systemActionHandler = null
         serviceScope.cancel()
