@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Logitech VID 0x046D (1133): Logi Bolt (0xC548), Unifying (0xC52B/C52F/C532/C534), Lightspeed (0xC539) -->
+    <usb-device vendor-id="1133" product-id="50504" />
+    <usb-device vendor-id="1133" product-id="50475" />
+    <usb-device vendor-id="1133" product-id="50479" />
+    <usb-device vendor-id="1133" product-id="50482" />
+    <usb-device vendor-id="1133" product-id="50484" />
+    <usb-device vendor-id="1133" product-id="50489" />
+    <usb-device vendor-id="1133" />
+</resources>

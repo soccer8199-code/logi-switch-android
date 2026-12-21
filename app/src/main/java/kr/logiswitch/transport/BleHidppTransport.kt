@@ -1,0 +1,569 @@
+package kr.logiswitch.transport
+
+import android.annotation.SuppressLint
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothGatt
+import android.bluetooth.BluetoothGattCallback
+import android.bluetooth.BluetoothGattCharacteristic
+import android.bluetooth.BluetoothGattDescriptor
+import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothProfile
+import android.content.Context
+import android.os.Build
+import kr.logiswitch.data.DiagnosticLogBus
+import kr.logiswitch.data.LogiDeviceEntry
+import kr.logiswitch.data.TransportKind
+import kr.logiswitch.engine.HidppFeatureId
+import kr.logiswitch.engine.HidppPacket
+import kr.logiswitch.engine.HidppSession
+import kr.logiswitch.engine.HidppTransport
+import kr.logiswitch.engine.ReportType
+import java.io.Closeable
+import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+
+object BleUuidCatalog {
+    val SERVICE_HID: UUID = UUID.fromString("00001812-0000-1000-8000-00805f9b34fb")
+    val SERVICE_BATTERY: UUID = UUID.fromString("0000180f-0000-1000-8000-00805f9b34fb")
+    val SERVICE_DEVICE_INFO: UUID = UUID.fromString("0000180a-0000-1000-8000-00805f9b34fb")
+    val SERVICE_GENERIC_ACCESS: UUID = UUID.fromString("00001800-0000-1000-8000-00805f9b34fb")
+    val SERVICE_GENERIC_ATTR: UUID = UUID.fromString("00001801-0000-1000-8000-00805f9b34fb")
+    val SERVICE_LOGI_VENDOR_HIDPP: UUID = UUID.fromString("00010000-0000-1000-8000-011f2000046d")
+
+    val CHAR_HID_REPORT: UUID = UUID.fromString("00002a4d-0000-1000-8000-00805f9b34fb")
+    val CHAR_HID_REPORT_MAP: UUID = UUID.fromString("00002a4b-0000-1000-8000-00805f9b34fb")
+    val CHAR_LOGI_VENDOR_HIDPP: UUID = UUID.fromString("00010001-0000-1000-8000-011f2000046d")
+
+    val DESC_CCCD: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
+    val DESC_REPORT_REF: UUID = UUID.fromString("00002908-0000-1000-8000-00805f9b34fb")
+
+    fun describeService(uuid: UUID): String = when (uuid) {
+        SERVICE_HID -> "HID over GATT (HOGP 0x1812)"
+        SERVICE_BATTERY -> "Battery Service (0x180F)"
+        SERVICE_DEVICE_INFO -> "Device Information (0x180A)"
+        SERVICE_GENERIC_ACCESS -> "Generic Access (0x1800)"
+        SERVICE_GENERIC_ATTR -> "Generic Attribute (0x1801)"
+        SERVICE_LOGI_VENDOR_HIDPP -> "Logitech Vendor HID++ (0x00010000)"
+        else -> "Custom/Other"
+    }
+
+    fun describeGattStatus(status: Int): String = when (status) {
+        BluetoothGatt.GATT_SUCCESS -> "GATT_SUCCESS(0)"
+        BluetoothGatt.GATT_READ_NOT_PERMITTED -> "GATT_READ_NOT_PERMITTED(2) - OS/기기 읽기 차단"
+        BluetoothGatt.GATT_WRITE_NOT_PERMITTED -> "GATT_WRITE_NOT_PERMITTED(3) - OS/기기 쓰기 차단"
+        BluetoothGatt.GATT_INSUFFICIENT_AUTHENTICATION -> "GATT_INSUFFICIENT_AUTHENTICATION(5) - 페어링/인증 부족"
+        BluetoothGatt.GATT_REQUEST_NOT_SUPPORTED -> "GATT_REQUEST_NOT_SUPPORTED(6)"
+        BluetoothGatt.GATT_INSUFFICIENT_ENCRYPTION -> "GATT_INSUFFICIENT_ENCRYPTION(15) - 암호화 필요"
+        8 -> "GATT_CONN_TIMEOUT(8) - 연결 시간 초과"
+        19 -> "GATT_CONN_TERMINATE_PEER_USER(19) - 기기가 연결 종료 (호스트 전환 또는 슬립)"
+        22 -> "GATT_CONN_TERMINATE_LOCAL_HOST(22) - 로컬 호스트 연결 종료"
+        133 -> "GATT_ERROR(133) - 안드로이드 BLE 스택 일반 오류 (재시도 또는 재연결 필요)"
+        BluetoothGatt.GATT_FAILURE -> "GATT_FAILURE(257)"
+        else -> "GATT_STATUS($status)"
+    }
+
+    fun describeProperties(props: Int): String {
+        val list = mutableListOf<String>()
+        if ((props and BluetoothGattCharacteristic.PROPERTY_READ) != 0) list += "READ"
+        if ((props and BluetoothGattCharacteristic.PROPERTY_WRITE) != 0) list += "WRITE"
+        if ((props and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0) list += "WRITE_NR"
+        if ((props and BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0) list += "NOTIFY"
+        if ((props and BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0) list += "INDICATE"
+        return if (list.isEmpty()) "NONE(0x%X)".format(props) else list.joinToString("|")
+    }
+}
+
+/**
+ * Direct BLE GATT HID++ 2.0 Transport & Diagnostic Manager.
+ */
+class BleHidppTransport private constructor(
+    private val gatt: BluetoothGatt,
+    private val txChar: BluetoothGattCharacteristic,
+    private val stripReportId: Boolean,
+    private val callback: InternalGattCallback,
+    override val transportName: String
+) : HidppTransport, Closeable {
+
+    override val preferredReportType: ReportType = ReportType.LONG
+
+    override fun send(packet: HidppPacket): Result<Unit> {
+        val bytes = if (stripReportId) packet.toBytesWithoutReportId() else packet.toBytes()
+        return callback.writeCharacteristicBlocking(gatt, txChar, bytes, 1500L)
+    }
+
+    override fun receive(timeoutMs: Long): Result<HidppPacket?> {
+        val raw = callback.incomingQueue.poll(timeoutMs, TimeUnit.MILLISECONDS)
+            ?: return Result.success(null)
+        return if (stripReportId) {
+            // Try decoding with Report ID first in case device includes it; otherwise prepend LONG/SHORT
+            HidppPacket.decode(raw).recoverCatching {
+                val type = if (raw.size >= 19) ReportType.LONG else ReportType.SHORT
+                HidppPacket.decodeWithoutReportId(type, raw).getOrThrow()
+            }
+        } else {
+            HidppPacket.decode(raw)
+        }
+    }
+
+    override fun close() {
+        try {
+            @SuppressLint("MissingPermission")
+            gatt.disconnect()
+            @SuppressLint("MissingPermission")
+            gatt.close()
+        } catch (_: Throwable) {
+        }
+    }
+
+    private class InternalGattCallback(private val deviceLabel: String) : BluetoothGattCallback() {
+        val connectedLatch = CountDownLatch(1)
+        val servicesLatch = CountDownLatch(1)
+        val lastConnectStatus = AtomicInteger(-1)
+        val lastServicesStatus = AtomicInteger(-1)
+
+        @Volatile
+        private var writeLatch: CountDownLatch? = null
+        private val lastWriteStatus = AtomicInteger(-1)
+
+        @Volatile
+        private var descReadLatch: CountDownLatch? = null
+        @Volatile
+        private var lastDescReadValue: ByteArray? = null
+
+        @Volatile
+        private var descWriteLatch: CountDownLatch? = null
+
+        val incomingQueue = LinkedBlockingQueue<ByteArray>()
+
+        @SuppressLint("MissingPermission")
+        override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
+            lastConnectStatus.set(status)
+            val stateName = when (newState) {
+                BluetoothProfile.STATE_CONNECTED -> "CONNECTED"
+                BluetoothProfile.STATE_DISCONNECTED -> "DISCONNECTED"
+                else -> "STATE($newState)"
+            }
+            DiagnosticLogBus.log(
+                "BLE",
+                "$deviceLabel 연결 상태 변경: $stateName, ${BleUuidCatalog.describeGattStatus(status)}"
+            )
+            if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
+                connectedLatch.countDown()
+                gatt.discoverServices()
+            } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                connectedLatch.countDown()
+                servicesLatch.countDown()
+                writeLatch?.countDown()
+            }
+        }
+
+        override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
+            lastServicesStatus.set(status)
+            DiagnosticLogBus.log(
+                "BLE",
+                "$deviceLabel 서비스 탐색 완료: ${BleUuidCatalog.describeGattStatus(status)}, 총 ${gatt.services.size}개 서비스"
+            )
+            servicesLatch.countDown()
+        }
+
+        override fun onCharacteristicWrite(
+            gatt: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic,
+            status: Int
+        ) {
+            lastWriteStatus.set(status)
+            if (status != BluetoothGatt.GATT_SUCCESS) {
+                DiagnosticLogBus.log(
+                    "BLE",
+                    "$deviceLabel Write 실패 (${characteristic.uuid}): ${BleUuidCatalog.describeGattStatus(status)}"
+                )
+            }
+            writeLatch?.countDown()
+        }
+
+        @Deprecated("Deprecated in API 33")
+        @Suppress("DEPRECATION")
+        override fun onCharacteristicChanged(
+            gatt: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic
+        ) {
+            val value = characteristic.value ?: return
+            handleNotify(characteristic.uuid, value)
+        }
+
+        override fun onCharacteristicChanged(
+            gatt: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic,
+            value: ByteArray
+        ) {
+            handleNotify(characteristic.uuid, value)
+        }
+
+        private fun handleNotify(uuid: UUID, value: ByteArray) {
+            val hex = value.joinToString(" ") { "%02X".format(it.toInt() and 0xFF) }
+            DiagnosticLogBus.log("BLE-RX", "$deviceLabel [$uuid] (${value.size}B): $hex")
+            incomingQueue.offer(value.copyOf())
+        }
+
+        @Deprecated("Deprecated in API 33")
+        @Suppress("DEPRECATION")
+        override fun onDescriptorRead(
+            gatt: BluetoothGatt,
+            descriptor: BluetoothGattDescriptor,
+            status: Int
+        ) {
+            lastDescReadValue = if (status == BluetoothGatt.GATT_SUCCESS) descriptor.value?.copyOf() else null
+            descReadLatch?.countDown()
+        }
+
+        override fun onDescriptorRead(
+            gatt: BluetoothGatt,
+            descriptor: BluetoothGattDescriptor,
+            status: Int,
+            value: ByteArray
+        ) {
+            lastDescReadValue = if (status == BluetoothGatt.GATT_SUCCESS) value.copyOf() else null
+            descReadLatch?.countDown()
+        }
+
+        override fun onDescriptorWrite(
+            gatt: BluetoothGatt,
+            descriptor: BluetoothGattDescriptor,
+            status: Int
+        ) {
+            descWriteLatch?.countDown()
+        }
+
+        @SuppressLint("MissingPermission")
+        fun readDescriptorBlocking(gatt: BluetoothGatt, desc: BluetoothGattDescriptor, timeoutMs: Long): ByteArray? {
+            lastDescReadValue = null
+            descReadLatch = CountDownLatch(1)
+            val ok = gatt.readDescriptor(desc)
+            if (!ok) return null
+            descReadLatch?.await(timeoutMs, TimeUnit.MILLISECONDS)
+            return lastDescReadValue
+        }
+
+        @SuppressLint("MissingPermission")
+        @Suppress("DEPRECATION")
+        fun enableNotificationsBlocking(
+            gatt: BluetoothGatt,
+            char: BluetoothGattCharacteristic,
+            timeoutMs: Long
+        ): Boolean {
+            gatt.setCharacteristicNotification(char, true)
+            val cccd = char.getDescriptor(BleUuidCatalog.DESC_CCCD) ?: return true
+            descWriteLatch = CountDownLatch(1)
+            val initiated = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                gatt.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) ==
+                    BluetoothGatt.GATT_SUCCESS
+            } else {
+                cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                gatt.writeDescriptor(cccd)
+            }
+            if (!initiated) return false
+            return descWriteLatch?.await(timeoutMs, TimeUnit.MILLISECONDS) ?: false
+        }
+
+        @SuppressLint("MissingPermission")
+        @Suppress("DEPRECATION")
+        fun writeCharacteristicBlocking(
+            gatt: BluetoothGatt,
+            char: BluetoothGattCharacteristic,
+            bytes: ByteArray,
+            timeoutMs: Long
+        ): Result<Unit> {
+            val hex = bytes.joinToString(" ") { "%02X".format(it.toInt() and 0xFF) }
+            DiagnosticLogBus.log("BLE-TX", "$deviceLabel [${char.uuid}] (${bytes.size}B): $hex")
+
+            val writeType = if ((char.properties and BluetoothGattCharacteristic.PROPERTY_WRITE) != 0) {
+                BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+            } else {
+                BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+            }
+
+            writeLatch = CountDownLatch(1)
+            lastWriteStatus.set(-1)
+
+            val started = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                gatt.writeCharacteristic(char, bytes, writeType) == BluetoothGatt.GATT_SUCCESS
+            } else {
+                char.writeType = writeType
+                char.value = bytes
+                gatt.writeCharacteristic(char)
+            }
+
+            if (!started) {
+                return Result.failure(
+                    IllegalStateException("BluetoothGatt.writeCharacteristic() 호출 거부됨 (안드로이드 OS HID/권한 차단 가능성)")
+                )
+            }
+
+            val completed = writeLatch?.await(timeoutMs, TimeUnit.MILLISECONDS) ?: false
+            if (!completed) {
+                return Result.failure(IllegalStateException("BLE Write 콜백 타임아웃 (${timeoutMs}ms)"))
+            }
+            val st = lastWriteStatus.get()
+            return if (st == BluetoothGatt.GATT_SUCCESS) {
+                Result.success(Unit)
+            } else {
+                Result.failure(IllegalStateException("BLE Write 오류: ${BleUuidCatalog.describeGattStatus(st)}"))
+            }
+        }
+    }
+
+    companion object {
+        private val LOGI_KEYWORDS = listOf("MX", "LOGI", "ERGO", "LIFT", "PEBBLE", "K380", "K780", "M720", "MASTER", "KEYS", "ANYWHERE")
+
+        @SuppressLint("MissingPermission")
+        fun listPairedDevices(context: Context, onlyLogitech: Boolean = false): List<LogiDeviceEntry> {
+            val manager = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager ?: return emptyList()
+            val adapter: BluetoothAdapter = manager.adapter ?: return emptyList()
+            val connectedAddrs = try {
+                manager.getConnectedDevices(BluetoothProfile.GATT).map { it.address }.toSet()
+            } catch (_: Throwable) {
+                emptySet()
+            }
+
+            val bonded = try {
+                adapter.bondedDevices?.toList().orEmpty()
+            } catch (e: SecurityException) {
+                DiagnosticLogBus.log("BLE", "블루투스 권한 부족으로 페어링 목록 조회 실패: ${e.message}")
+                return emptyList()
+            }
+
+            return bonded
+                .filter { dev ->
+                    val name = dev.name.orEmpty().uppercase()
+                    !onlyLogitech || LOGI_KEYWORDS.any { name.contains(it) }
+                }
+                .sortedWith(
+                    compareByDescending<BluetoothDevice> { dev ->
+                        val name = dev.name.orEmpty().uppercase()
+                        LOGI_KEYWORDS.any { name.contains(it) }
+                    }.thenBy { it.name.orEmpty() }
+                )
+                .map { dev ->
+                    val name = dev.name ?: "이름 없는 BT 기기"
+                    val isLogi = LOGI_KEYWORDS.any { name.uppercase().contains(it) }
+                    val isConn = connectedAddrs.contains(dev.address)
+                    val tag = if (isLogi) "Logitech BLE" else "BT 기기"
+                    LogiDeviceEntry(
+                        id = "ble:${dev.address}",
+                        displayName = name,
+                        subtitle = "$tag · ${dev.address}" + if (isConn) " · GATT 연결됨" else "",
+                        transportKind = TransportKind.BLE,
+                        bleAddress = dev.address,
+                        connected = isConn
+                    )
+                }
+        }
+
+        /**
+         * Connects to [address], dumps all GATT Services/Characteristics/Descriptors to [DiagnosticLogBus],
+         * and returns an open [BleHidppTransport] if a usable HID++ characteristic is found.
+         */
+        @SuppressLint("MissingPermission")
+        fun connectAndOpen(
+            context: Context,
+            address: String,
+            dumpAllServices: Boolean = true,
+            timeoutMs: Long = 8000L
+        ): Result<BleHidppTransport> {
+            val manager = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+                ?: return Result.failure(IllegalStateException("BluetoothManager를 사용할 수 없습니다."))
+            val adapter = manager.adapter
+                ?: return Result.failure(IllegalStateException("BluetoothAdapter가 없습니다."))
+            if (!adapter.isEnabled) {
+                return Result.failure(IllegalStateException("블루투스가 꺼져 있습니다."))
+            }
+
+            val device = try {
+                adapter.getRemoteDevice(address)
+            } catch (e: IllegalArgumentException) {
+                return Result.failure(e)
+            }
+
+            val label = "${device.name ?: address} ($address)"
+            val cb = InternalGattCallback(label)
+            DiagnosticLogBus.log("BLE", "=== $label GATT 연결 시작 ===")
+
+            val gatt = try {
+                device.connectGatt(context.applicationContext, false, cb, BluetoothDevice.TRANSPORT_LE)
+            } catch (e: SecurityException) {
+                return Result.failure(IllegalStateException("BLUETOOTH_CONNECT 권한이 필요합니다: ${e.message}"))
+            } ?: return Result.failure(IllegalStateException("connectGatt()가 null을 반환했습니다."))
+
+            if (!cb.connectedLatch.await(timeoutMs, TimeUnit.MILLISECONDS) ||
+                cb.lastConnectStatus.get() != BluetoothGatt.GATT_SUCCESS
+            ) {
+                val st = cb.lastConnectStatus.get()
+                gatt.close()
+                return Result.failure(
+                    IllegalStateException("BLE 연결 실패: ${BleUuidCatalog.describeGattStatus(st)}")
+                )
+            }
+
+            if (!cb.servicesLatch.await(timeoutMs, TimeUnit.MILLISECONDS) ||
+                cb.lastServicesStatus.get() != BluetoothGatt.GATT_SUCCESS
+            ) {
+                val st = cb.lastServicesStatus.get()
+                gatt.close()
+                return Result.failure(
+                    IllegalStateException("GATT 서비스 탐색 실패: ${BleUuidCatalog.describeGattStatus(st)}")
+                )
+            }
+
+            var vendorHidppChar: BluetoothGattCharacteristic? = null
+            var hogpHidppChar: BluetoothGattCharacteristic? = null
+            var hasHogpService = false
+
+            for (svc in gatt.services) {
+                if (svc.uuid == BleUuidCatalog.SERVICE_HID) hasHogpService = true
+                if (dumpAllServices) {
+                    DiagnosticLogBus.log(
+                        "GATT",
+                        "Service: ${svc.uuid} [${BleUuidCatalog.describeService(svc.uuid)}]"
+                    )
+                }
+                for (ch in svc.characteristics) {
+                    val propsStr = BleUuidCatalog.describeProperties(ch.properties)
+                    var refSummary = ""
+                    val refDesc = ch.getDescriptor(BleUuidCatalog.DESC_REPORT_REF)
+                    if (refDesc != null && dumpAllServices) {
+                        val refVal = cb.readDescriptorBlocking(gatt, refDesc, 600L)
+                        if (refVal != null && refVal.size >= 2) {
+                            val reportId = refVal[0].toInt() and 0xFF
+                            val reportType = refVal[1].toInt() and 0xFF
+                            refSummary = " [ReportRef id=0x%02X, type=%d]".format(reportId, reportType)
+                            if (svc.uuid == BleUuidCatalog.SERVICE_HID &&
+                                ch.uuid == BleUuidCatalog.CHAR_HID_REPORT &&
+                                (reportId == 0x11 || reportId == 0x10) &&
+                                ((ch.properties and (BluetoothGattCharacteristic.PROPERTY_WRITE or BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE)) != 0)
+                            ) {
+                                hogpHidppChar = ch
+                            }
+                        }
+                    }
+
+                    if (dumpAllServices) {
+                        val descList = ch.descriptors.joinToString(",") { it.uuid.toString().substring(4, 8) }
+                        DiagnosticLogBus.log(
+                            "GATT",
+                            "  └ Char: ${ch.uuid} ($propsStr) desc=[$descList]$refSummary"
+                        )
+                    }
+
+                    if (svc.uuid == BleUuidCatalog.SERVICE_LOGI_VENDOR_HIDPP &&
+                        ch.uuid == BleUuidCatalog.CHAR_LOGI_VENDOR_HIDPP
+                    ) {
+                        vendorHidppChar = ch
+                    } else if (svc.uuid == BleUuidCatalog.SERVICE_HID &&
+                        ch.uuid == BleUuidCatalog.CHAR_HID_REPORT &&
+                        hogpHidppChar == null &&
+                        ((ch.properties and (BluetoothGattCharacteristic.PROPERTY_WRITE or BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE)) != 0)
+                    ) {
+                        hogpHidppChar = ch
+                    }
+                }
+            }
+
+            val chosen = vendorHidppChar ?: hogpHidppChar
+            if (chosen == null) {
+                val diagnosis = buildString {
+                    append("HID++ 2.0 송수신 가능한 Characteristic을 찾지 못했습니다. ")
+                    if (!hasHogpService) {
+                        append("원인: 안드로이드 OS 보안 정책이 서드파티 앱에서 HOGP(0x1812) 서비스를 숨겼으며, ")
+                        append("Logitech Vendor HID++(00010000-...) 서비스도 노출되지 않았습니다. ")
+                        append("해결책: USB-C Logi Bolt 수신기(Transport B)를 연결하면 비루팅으로 100% 제어 가능합니다.")
+                    } else {
+                        append("HOGP(0x1812)는 보이나 쓰기 가능한 HID++ Report(0x2A4D) 특성이 차단되었습니다.")
+                    }
+                }
+                DiagnosticLogBus.log("BLE-DIAG", diagnosis)
+                gatt.close()
+                return Result.failure(IllegalStateException(diagnosis))
+            }
+
+            val isVendor = (chosen == vendorHidppChar)
+            DiagnosticLogBus.log(
+                "BLE-DIAG",
+                "선택된 HID++ 특성: ${chosen.uuid} (${if (isVendor) "Logitech Vendor HID++" else "HOGP Report 0x2A4D"})"
+            )
+            cb.enableNotificationsBlocking(gatt, chosen, 1000L)
+
+            return Result.success(
+                BleHidppTransport(
+                    gatt = gatt,
+                    txChar = chosen,
+                    stripReportId = !isVendor, // Vendor HID++ accepts full/20B or 19B; HOGP ReportRef implies ReportID
+                    callback = cb,
+                    transportName = "BLE($label)"
+                )
+            )
+        }
+
+        /**
+         * Runs full BLE diagnostic: GATT dump + HID++ Root ping + CHANGE_HOST (0x1814) query.
+         */
+        fun runFullDiagnostic(context: Context, address: String): String {
+            val openRes = connectAndOpen(context, address, dumpAllServices = true)
+            if (openRes.isFailure) {
+                val msg = "BLE 진단 종료(연결/특성 탐색 실패): ${openRes.exceptionOrNull()?.message}"
+                DiagnosticLogBus.log("BLE-DIAG", msg)
+                return msg
+            }
+
+            return openRes.getOrThrow().use { transport ->
+                val session = HidppSession(transport, deviceIndex = HidppPacket.DIRECT_DEVICE_INDEX)
+                val sb = StringBuilder()
+
+                val ping = session.ping()
+                if (ping.isSuccess) {
+                    val v = ping.getOrThrow()
+                    val line = "HID++ Ping 성공: 프로토콜 v${v.major}.${v.minor}"
+                    DiagnosticLogBus.log("BLE-DIAG", line)
+                    sb.appendLine(line)
+                } else {
+                    val line = "HID++ Ping 실패: ${ping.exceptionOrNull()?.message}"
+                    DiagnosticLogBus.log("BLE-DIAG", line)
+                    sb.appendLine(line)
+                }
+
+                val name = session.readDeviceName()
+                if (name.isSuccess) {
+                    val line = "DEVICE_NAME(0x0005): ${name.getOrThrow()}"
+                    DiagnosticLogBus.log("BLE-DIAG", line)
+                    sb.appendLine(line)
+                }
+
+                val chFeat = session.resolveFeature(HidppFeatureId.CHANGE_HOST)
+                if (chFeat.isSuccess) {
+                    val f = chFeat.getOrThrow()
+                    val line = "CHANGE_HOST(0x1814): supported=${f.isSupported}, idx=0x%02X, ver=${f.featureVersion}".format(f.featureIndex)
+                    DiagnosticLogBus.log("BLE-DIAG", line)
+                    sb.appendLine(line)
+                    if (f.isSupported) {
+                        val hostInfo = session.getHostInfo()
+                        if (hostInfo.isSuccess) {
+                            val hi = hostInfo.getOrThrow()
+                            val hLine = "현재 호스트: ${hi.currentHostDisplayNumber} / 총 ${hi.hostCount}개 채널"
+                            DiagnosticLogBus.log("BLE-DIAG", hLine)
+                            sb.appendLine(hLine)
+                        }
+                    }
+                } else {
+                    val line = "CHANGE_HOST(0x1814) 조회 실패: ${chFeat.exceptionOrNull()?.message}"
+                    DiagnosticLogBus.log("BLE-DIAG", line)
+                    sb.appendLine(line)
+                }
+
+                sb.toString().trim().ifEmpty { "BLE 진단 완료 (로그 참조)" }
+            }
+        }
+    }
+}

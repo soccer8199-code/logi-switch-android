@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">LogiSwitch</string>
+    <string name="accessibility_service_label">LogiSwitch 버튼 매핑</string>
+    <string name="accessibility_service_description">Logitech MX Master 4 등 외부 마우스 사이드 버튼과 키보드 단축키를 감지해 Easy-Switch 1/2/3번 전환 또는 안드로이드 동작으로 실행합니다.</string>
+</resources>

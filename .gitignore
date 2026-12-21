@@ -1,0 +1,17 @@
+.tools*/
+.sdk/
+.cache/
+.android/
+.gradle/
+.kotlin/
+build/
+*/build/
+**/build/
+local.properties
+keystore.properties
+*.jks
+*.keystore
+*.log
+*.apk
+FORENSIC_REPORT.md
+release-dist/

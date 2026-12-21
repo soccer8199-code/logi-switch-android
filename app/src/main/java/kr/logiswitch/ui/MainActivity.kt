@@ -1,0 +1,740 @@
+package kr.logiswitch.ui
+
+import android.Manifest
+import android.bluetooth.BluetoothDevice
+import android.content.BroadcastReceiver
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.hardware.input.InputManager
+import android.hardware.usb.UsbDevice
+import android.hardware.usb.UsbManager
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
+import android.view.KeyEvent
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Mouse
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.TouchApp
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Icon
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kr.logiswitch.BuildConfig
+import kr.logiswitch.data.AppPreferences
+import kr.logiswitch.data.DefaultRemappableButtons
+import kr.logiswitch.data.DeviceDiscoverySnapshot
+import kr.logiswitch.data.DiagnosticLogBus
+import kr.logiswitch.data.LogiDeviceEntry
+import kr.logiswitch.data.MappedAction
+import kr.logiswitch.service.LogiSwitchAccessibilityService
+import kr.logiswitch.transport.BleHidppTransport
+import kr.logiswitch.transport.DeviceDiscoveryManager
+import kr.logiswitch.transport.SwitchCoordinator
+import kr.logiswitch.transport.UsbHidppTransport
+import kr.logiswitch.ui.screens.ButtonsScreen
+import kr.logiswitch.ui.screens.DevicesScreen
+import kr.logiswitch.ui.screens.SettingsScreen
+import kr.logiswitch.ui.screens.UpdateUiState
+import kr.logiswitch.ui.theme.LogiColors
+import kr.logiswitch.ui.theme.LogiSwitchTheme
+import kr.logiswitch.updater.AppUpdater
+import kr.logiswitch.updater.ReleaseInfo
+import java.io.File
+
+class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
+
+    private lateinit var prefs: AppPreferences
+    private lateinit var coordinator: SwitchCoordinator
+    private lateinit var inputManager: InputManager
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    // Compose UI State
+    private var selectedTab by mutableIntStateOf(0)
+    private var snapshot by mutableStateOf(DeviceDiscoverySnapshot())
+    private var channelNames by mutableStateOf(AppPreferences.DEFAULT_CHANNEL_NAMES)
+    private var activeHostIndex by mutableIntStateOf(0)
+    private var switchingHostIndex by mutableStateOf<Int?>(null)
+    private var lastSwitchMessage by mutableStateOf<String?>(null)
+    private var hasBtPermission by mutableStateOf(true)
+    private var isAccessibilityEnabled by mutableStateOf(false)
+
+    private var followKeyboardEnabled by mutableStateOf(false)
+    private var followKeyboardName by mutableStateOf("선택된 키보드 없음")
+    private var followTargetHostIndex by mutableIntStateOf(0)
+    private var groupSwitchMode by mutableStateOf(true)
+
+    private var remapEnabled by mutableStateOf(true)
+    private var isCapturingKey by mutableStateOf(false)
+    private var buttonActions by mutableStateOf<Map<Int, MappedAction>>(emptyMap())
+    private var customKeyCodes by mutableStateOf<Set<Int>>(emptySet())
+
+    private var updateState by mutableStateOf(UpdateUiState())
+    private var pendingInstallApk: File? = null
+
+    private var showFollowKeyboardDialog by mutableStateOf(false)
+    private var showBleDiagDialog by mutableStateOf(false)
+
+    private val btPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { result ->
+        val granted = result.values.all { it }
+        DiagnosticLogBus.log("PERM", "블루투스 권한 결과: ${if (granted) "허용됨" else "일부 거부됨"}")
+        hasBtPermission = checkBtPermissionsGranted()
+        refreshDevicesAsync()
+    }
+
+    private val installPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        val apk = pendingInstallApk
+        if (apk != null && apk.exists() && AppUpdater.canInstallPackages(this)) {
+            pendingInstallApk = null
+            launchApkInstaller(apk)
+        }
+    }
+
+    private val usbPermissionReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action != UsbHidppTransport.ACTION_USB_PERMISSION) return
+            val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
+            val dev: UsbDevice? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
+            }
+            val name = dev?.let { UsbHidppTransport.describeReceiver(it) } ?: "USB 수신기"
+            DiagnosticLogBus.log("USB", "$name 권한 결과: ${if (granted) "허용됨" else "거부됨"}")
+            if (granted) refreshDevicesAsync()
+        }
+    }
+
+    private val btAclReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            val action = intent.action ?: return
+            val dev: BluetoothDevice? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
+            }
+            if (dev != null) {
+                when (action) {
+                    BluetoothDevice.ACTION_ACL_CONNECTED ->
+                        DeviceDiscoveryManager.onAclConnectionChanged(dev.address, true)
+                    BluetoothDevice.ACTION_ACL_DISCONNECTED ->
+                        DeviceDiscoveryManager.onAclConnectionChanged(dev.address, false)
+                }
+                refreshDevicesAsync()
+            }
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        prefs = AppPreferences(this)
+        coordinator = SwitchCoordinator(this)
+        inputManager = getSystemService(Context.INPUT_SERVICE) as InputManager
+
+        loadPrefsToState()
+
+        ContextCompat.registerReceiver(
+            this,
+            usbPermissionReceiver,
+            IntentFilter(UsbHidppTransport.ACTION_USB_PERMISSION),
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+        ContextCompat.registerReceiver(
+            this,
+            btAclReceiver,
+            IntentFilter().apply {
+                addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
+                addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
+            },
+            ContextCompat.RECEIVER_EXPORTED
+        )
+
+        setContent {
+            LogiSwitchTheme {
+                MainAppScaffold()
+            }
+        }
+
+        hasBtPermission = checkBtPermissionsGranted()
+        if (!hasBtPermission) {
+            requestBtPermissions()
+        }
+        refreshDevicesAsync()
+        checkForUpdates(silent = true)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        inputManager.registerInputDeviceListener(this, mainHandler)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        hasBtPermission = checkBtPermissionsGranted()
+        isAccessibilityEnabled = checkAccessibilityEnabled() || DiagnosticLogBus.accessibilityActive.value
+        refreshDevicesAsync()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        runCatching { inputManager.unregisterInputDeviceListener(this) }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        runCatching { unregisterReceiver(usbPermissionReceiver) }
+        runCatching { unregisterReceiver(btAclReceiver) }
+        DiagnosticLogBus.onNextKeyCaptured = null
+    }
+
+    // InputManager.InputDeviceListener callbacks for instant real-time peripheral updates
+    override fun onInputDeviceAdded(deviceId: Int) = refreshDevicesAsync()
+    override fun onInputDeviceRemoved(deviceId: Int) = refreshDevicesAsync()
+    override fun onInputDeviceChanged(deviceId: Int) = refreshDevicesAsync()
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (!checkAccessibilityEnabled()) {
+            val devName = event.device?.name ?: "InApp"
+            DiagnosticLogBus.recordInput(
+                kind = "KEY",
+                codeLabel = "${KeyEvent.keyCodeToString(event.keyCode)} (${event.keyCode})",
+                detail = "${if (event.action == KeyEvent.ACTION_DOWN) "DOWN" else "UP"} · scan=${event.scanCode}",
+                deviceName = devName
+            )
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    @Composable
+    private fun MainAppScaffold() {
+        val logs by DiagnosticLogBus.logs.collectAsState()
+        val inputEvents by DiagnosticLogBus.inputEvents.collectAsState()
+        val a11yLive by DiagnosticLogBus.accessibilityActive.collectAsState()
+        val a11yActive = isAccessibilityEnabled || a11yLive
+
+        Scaffold(
+            containerColor = LogiColors.Background,
+            bottomBar = {
+                NavigationBar(
+                    containerColor = LogiColors.Card,
+                    tonalElevation = 0.dp
+                ) {
+                    NavigationBarItem(
+                        selected = selectedTab == 0,
+                        onClick = { selectedTab = 0 },
+                        icon = { Icon(Icons.Rounded.Mouse, contentDescription = "기기") },
+                        label = { Text("기기", fontSize = 12.sp, fontWeight = FontWeight.Medium) },
+                        colors = navItemColors()
+                    )
+                    NavigationBarItem(
+                        selected = selectedTab == 1,
+                        onClick = { selectedTab = 1 },
+                        icon = { Icon(Icons.Rounded.TouchApp, contentDescription = "버튼") },
+                        label = { Text("버튼", fontSize = 12.sp, fontWeight = FontWeight.Medium) },
+                        colors = navItemColors()
+                    )
+                    NavigationBarItem(
+                        selected = selectedTab == 2,
+                        onClick = { selectedTab = 2 },
+                        icon = { Icon(Icons.Rounded.Settings, contentDescription = "설정") },
+                        label = { Text("설정", fontSize = 12.sp, fontWeight = FontWeight.Medium) },
+                        colors = navItemColors()
+                    )
+                }
+            }
+        ) { innerPadding ->
+            val contentMod = Modifier.padding(innerPadding)
+            when (selectedTab) {
+                0 -> DevicesScreen(
+                    snapshot = snapshot,
+                    channelNames = channelNames,
+                    activeHostIndex = activeHostIndex,
+                    switchingHostIndex = switchingHostIndex,
+                    lastSwitchMessage = lastSwitchMessage,
+                    hasBtPermission = hasBtPermission,
+                    isAccessibilityEnabled = a11yActive,
+                    updateAvailable = updateState.updateAvailable,
+                    followKeyboardEnabled = followKeyboardEnabled,
+                    followKeyboardName = followKeyboardName,
+                    followTargetHostIndex = followTargetHostIndex,
+                    groupSwitchMode = groupSwitchMode,
+                    onRefreshDevices = {
+                        refreshDevicesAsync()
+                        Toast.makeText(this, "연결된 기기를 다시 확인했습니다", Toast.LENGTH_SHORT).show()
+                    },
+                    onUpdateIconClick = {
+                        selectedTab = 2
+                        checkForUpdates(silent = false)
+                    },
+                    onRequestBtPermission = { requestBtPermissions() },
+                    onOpenAccessibilitySettings = { openAccessibilitySettings() },
+                    onSwitchHost = { idx -> triggerHostSwitch(idx) },
+                    onToggleFollowKeyboard = { enabled ->
+                        prefs.followKeyboardEnabled = enabled
+                        followKeyboardEnabled = enabled
+                        if (enabled && prefs.followKeyboardAddress == null) {
+                            showFollowKeyboardDialog = true
+                        }
+                    },
+                    onPickFollowKeyboard = { showFollowKeyboardDialog = true },
+                    onSelectFollowTargetHost = { idx ->
+                        prefs.followTargetHostIndex = idx
+                        followTargetHostIndex = idx
+                    },
+                    onToggleGroupSwitchMode = { enabled ->
+                        prefs.groupSwitchMode = enabled
+                        prefs.remapUsesGroupSwitch = enabled
+                        groupSwitchMode = enabled
+                    },
+                    modifier = contentMod
+                )
+
+                1 -> ButtonsScreen(
+                    remapEnabled = remapEnabled,
+                    isAccessibilityEnabled = a11yActive,
+                    isCapturingKey = isCapturingKey,
+                    channelNames = channelNames,
+                    buttonActions = buttonActions,
+                    customKeyCodes = customKeyCodes,
+                    onToggleRemapEnabled = { enabled ->
+                        prefs.remapEnabled = enabled
+                        remapEnabled = enabled
+                    },
+                    onOpenAccessibilitySettings = { openAccessibilitySettings() },
+                    onSelectButtonAction = { keyCode, action ->
+                        prefs.setButtonAction(keyCode, action)
+                        reloadButtonActions()
+                    },
+                    onStartCaptureKey = { startCustomKeyCapture() },
+                    onCancelCaptureKey = { cancelCustomKeyCapture() },
+                    modifier = contentMod
+                )
+
+                2 -> SettingsScreen(
+                    versionName = BuildConfig.VERSION_NAME,
+                    versionCode = BuildConfig.VERSION_CODE,
+                    updateState = updateState,
+                    channelNames = channelNames,
+                    otherPairedBluetooth = snapshot.otherPairedBluetooth,
+                    diagnosticLogs = logs,
+                    inputEvents = inputEvents,
+                    onCheckUpdate = { checkForUpdates(silent = false) },
+                    onInstallUpdate = { release -> downloadAndInstallUpdate(release) },
+                    onSaveChannelNames = { c1, c2, c3 ->
+                        prefs.setChannelName(0, c1)
+                        prefs.setChannelName(1, c2)
+                        prefs.setChannelName(2, c3)
+                        channelNames = prefs.getAllChannelNames()
+                        Toast.makeText(this, "채널 이름이 저장되었습니다", Toast.LENGTH_SHORT).show()
+                    },
+                    onRunBleDiagnostic = { showBleDiagDialog = true },
+                    onRunUsbDiagnostic = { runUsbDiagnostic() },
+                    onCopyDiagnostics = { copyDiagnosticsToClipboard() },
+                    onClearDiagnostics = {
+                        DiagnosticLogBus.clearLogs()
+                        DiagnosticLogBus.clearInputEvents()
+                        Toast.makeText(this, "진단 기록을 비웠습니다", Toast.LENGTH_SHORT).show()
+                    },
+                    modifier = contentMod
+                )
+            }
+        }
+
+        if (showFollowKeyboardDialog) {
+            val candidates = (snapshot.allPeripherals.filter { it.bleAddress != null } + snapshot.otherPairedBluetooth)
+                .distinctBy { it.bleAddress }
+            BluetoothDevicePickerDialog(
+                title = "따라갈 블루투스 키보드 선택",
+                devices = candidates,
+                onSelect = { chosen ->
+                    prefs.followKeyboardAddress = chosen.bleAddress
+                    prefs.followKeyboardName = chosen.displayName
+                    followKeyboardName = chosen.displayName
+                    DiagnosticLogBus.log("FOLLOW", "감시 키보드 지정: ${chosen.displayName} (${chosen.bleAddress})")
+                    showFollowKeyboardDialog = false
+                },
+                onDismiss = { showFollowKeyboardDialog = false }
+            )
+        }
+
+        if (showBleDiagDialog) {
+            val candidates = (snapshot.allPeripherals.filter { it.bleAddress != null } + snapshot.otherPairedBluetooth)
+                .distinctBy { it.bleAddress }
+            BluetoothDevicePickerDialog(
+                title = "BLE GATT 진단 대상 선택",
+                devices = candidates,
+                onSelect = { chosen ->
+                    showBleDiagDialog = false
+                    val addr = chosen.bleAddress ?: return@BluetoothDevicePickerDialog
+                    Toast.makeText(this, "${chosen.displayName} 진단 시작...", Toast.LENGTH_SHORT).show()
+                    lifecycleScope.launch(Dispatchers.IO) {
+                        BleHidppTransport.runFullDiagnostic(this@MainActivity, addr)
+                    }
+                },
+                onDismiss = { showBleDiagDialog = false }
+            )
+        }
+    }
+
+    @Composable
+    private fun navItemColors() = NavigationBarItemDefaults.colors(
+        selectedIconColor = LogiColors.Cyan,
+        selectedTextColor = LogiColors.Cyan,
+        indicatorColor = LogiColors.Cyan.copy(alpha = 0.14f),
+        unselectedIconColor = LogiColors.TextMuted,
+        unselectedTextColor = LogiColors.TextMuted
+    )
+
+    @Composable
+    private fun BluetoothDevicePickerDialog(
+        title: String,
+        devices: List<LogiDeviceEntry>,
+        onSelect: (LogiDeviceEntry) -> Unit,
+        onDismiss: () -> Unit
+    ) {
+        AlertDialog(
+            onDismissRequest = onDismiss,
+            containerColor = LogiColors.Card,
+            titleContentColor = LogiColors.TextPrimary,
+            textContentColor = LogiColors.TextSecondary,
+            title = { Text(title, fontSize = 17.sp, fontWeight = FontWeight.Bold) },
+            text = {
+                if (devices.isEmpty()) {
+                    Text("페어링된 블루투스 기기가 없거나 블루투스 권한이 필요합니다.")
+                } else {
+                    LazyColumn(
+                        modifier = Modifier.heightIn(max = 320.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        items(devices, key = { it.id }) { dev ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(LogiColors.Elevated)
+                                    .clickable { onSelect(dev) }
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(8.dp)
+                                        .clip(CircleShape)
+                                        .background(if (dev.connected) LogiColors.Mint else LogiColors.TextMuted)
+                                )
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = dev.displayName,
+                                        color = LogiColors.TextPrimary,
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Text(
+                                        text = if (dev.connected) "연결됨" else "미연결",
+                                        color = if (dev.connected) LogiColors.Mint else LogiColors.TextMuted,
+                                        fontSize = 11.sp
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = onDismiss) {
+                    Text("닫기", color = LogiColors.TextSecondary)
+                }
+            }
+        )
+    }
+
+    // -------------------------------------------------------------------------
+    // Actions & Helpers
+    // -------------------------------------------------------------------------
+    private fun loadPrefsToState() {
+        channelNames = prefs.getAllChannelNames()
+        activeHostIndex = prefs.lastActiveHostIndex
+        followKeyboardEnabled = prefs.followKeyboardEnabled
+        followKeyboardName = prefs.followKeyboardName
+        followTargetHostIndex = prefs.followTargetHostIndex
+        groupSwitchMode = prefs.groupSwitchMode
+        remapEnabled = prefs.remapEnabled
+        reloadButtonActions()
+    }
+
+    private fun reloadButtonActions() {
+        val customs = prefs.getCustomKeyCodes()
+        customKeyCodes = customs
+        val allCodes = (DefaultRemappableButtons.presets.map { it.keyCode } + customs).distinct()
+        buttonActions = allCodes.associateWith { prefs.getButtonAction(it) }
+    }
+
+    private fun refreshDevicesAsync() {
+        lifecycleScope.launch {
+            val snap = withContext(Dispatchers.IO) {
+                coordinator.refreshSnapshot()
+            }
+            snapshot = snap
+        }
+    }
+
+    private fun triggerHostSwitch(hostIndex: Int) {
+        switchingHostIndex = hostIndex
+        val alias = channelNames.getOrElse(hostIndex) { "${hostIndex + 1}번" }
+        lastSwitchMessage = "${hostIndex + 1}번 ($alias)으로 전환 중..."
+        lifecycleScope.launch {
+            val report = withContext(Dispatchers.IO) {
+                coordinator.switchToHost(hostIndex, prefs.groupSwitchMode)
+            }
+            switchingHostIndex = null
+            if (report.successCount > 0) {
+                activeHostIndex = hostIndex
+                lastSwitchMessage = "${hostIndex + 1}번 ($alias) 전환 완료"
+            } else {
+                lastSwitchMessage = "${hostIndex + 1}번 ($alias) 전환 실패 — 기기 연결 상태를 확인해주세요"
+            }
+            refreshDevicesAsync()
+        }
+    }
+
+    private fun startCustomKeyCapture() {
+        if (!checkAccessibilityEnabled() && !DiagnosticLogBus.accessibilityActive.value) {
+            Toast.makeText(this, "먼저 접근성에서 LogiSwitch를 켜주세요", Toast.LENGTH_SHORT).show()
+            openAccessibilitySettings()
+            return
+        }
+        isCapturingKey = true
+        DiagnosticLogBus.onNextKeyCaptured = { keyCode, keyName ->
+            runOnUiThread {
+                isCapturingKey = false
+                prefs.addCustomKeyCode(keyCode)
+                reloadButtonActions()
+                Toast.makeText(this, "버튼 감지됨: $keyName", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun cancelCustomKeyCapture() {
+        isCapturingKey = false
+        DiagnosticLogBus.onNextKeyCaptured = null
+    }
+
+    private fun checkForUpdates(silent: Boolean) {
+        if (updateState.checking || updateState.downloading) return
+        updateState = updateState.copy(
+            checking = true,
+            statusMessage = if (silent) updateState.statusMessage else "최신 버전을 확인하는 중..."
+        )
+        lifecycleScope.launch {
+            val result = AppUpdater.checkLatestRelease(BuildConfig.VERSION_CODE)
+            result.onSuccess { check ->
+                updateState = updateState.copy(
+                    checking = false,
+                    updateAvailable = check.updateAvailable,
+                    latestRelease = check.release,
+                    statusMessage = if (check.updateAvailable) {
+                        "새 버전 ${check.release.tagName}을 설치할 수 있습니다"
+                    } else if (!silent) {
+                        "현재 최신 버전(v${BuildConfig.VERSION_NAME})을 사용 중입니다"
+                    } else {
+                        null
+                    }
+                )
+            }.onFailure { err ->
+                updateState = updateState.copy(
+                    checking = false,
+                    statusMessage = if (silent) null else "업데이트 확인 실패: ${err.message}"
+                )
+            }
+        }
+    }
+
+    private fun downloadAndInstallUpdate(release: ReleaseInfo) {
+        if (updateState.downloading) return
+        updateState = updateState.copy(
+            downloading = true,
+            downloadProgress = 0,
+            statusMessage = "APK 다운로드 시작..."
+        )
+        lifecycleScope.launch {
+            val res = AppUpdater.downloadApk(this@MainActivity, release) { pct ->
+                mainHandler.post {
+                    updateState = updateState.copy(downloadProgress = pct)
+                }
+            }
+            res.onSuccess { apkFile ->
+                updateState = updateState.copy(
+                    downloading = false,
+                    downloadProgress = 100,
+                    statusMessage = "검증 완료! 설치 화면을 엽니다."
+                )
+                if (AppUpdater.canInstallPackages(this@MainActivity)) {
+                    launchApkInstaller(apkFile)
+                } else {
+                    pendingInstallApk = apkFile
+                    Toast.makeText(
+                        this@MainActivity,
+                        "'출처를 알 수 없는 앱 설치'를 허용해 주세요",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    installPermissionLauncher.launch(
+                        AppUpdater.createInstallPermissionIntent(this@MainActivity)
+                    )
+                }
+            }.onFailure { err ->
+                updateState = updateState.copy(
+                    downloading = false,
+                    statusMessage = "다운로드 실패: ${err.message}"
+                )
+                Toast.makeText(this@MainActivity, "업데이트 실패: ${err.message}", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private fun launchApkInstaller(apkFile: File) {
+        runCatching {
+            startActivity(AppUpdater.createInstallApkIntent(this, apkFile))
+        }.onFailure { err ->
+            Toast.makeText(this, "설치 화면 열기 실패: ${err.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun runUsbDiagnostic() {
+        Toast.makeText(this, "USB-C 수신기 확인 중...", Toast.LENGTH_SHORT).show()
+        lifecycleScope.launch(Dispatchers.IO) {
+            val receivers = UsbHidppTransport.listConnectedReceivers(this@MainActivity)
+            if (receivers.isEmpty()) {
+                DiagnosticLogBus.log("USB-DIAG", "연결된 Logitech USB 수신기(VID 0x046D) 없음")
+            } else {
+                receivers.forEach { dev ->
+                    val hasPerm = UsbHidppTransport.hasPermission(this@MainActivity, dev)
+                    DiagnosticLogBus.log(
+                        "USB-DIAG",
+                        "감지: ${UsbHidppTransport.describeReceiver(dev)} VID=0x%04X PID=0x%04X iface=${dev.interfaceCount} 권한=$hasPerm".format(
+                            dev.vendorId, dev.productId
+                        )
+                    )
+                    if (!hasPerm) {
+                        UsbHidppTransport.requestPermission(this@MainActivity, dev)
+                    }
+                }
+                UsbHidppTransport.scanPairedSlots(this@MainActivity)
+            }
+            withContext(Dispatchers.Main) { refreshDevicesAsync() }
+        }
+    }
+
+    private fun copyDiagnosticsToClipboard() {
+        val report = buildString {
+            appendLine("=== LogiSwitch v${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE}) ===")
+            appendLine("연결된 기기: ${snapshot.connectedPeripherals.joinToString { "${it.displayName}(${it.transportKind.shortBadge})" }.ifEmpty { "없음" }}")
+            appendLine("대기 중 기기: ${snapshot.disconnectedPeripherals.joinToString { it.displayName }.ifEmpty { "없음" }}")
+            appendLine()
+            appendLine("--- 실시간 입력 모니터 ---")
+            val inputs = DiagnosticLogBus.inputEvents.value
+            if (inputs.isEmpty()) {
+                appendLine("(기록 없음)")
+            } else {
+                inputs.take(30).forEach { e ->
+                    appendLine("[${e.timestamp}][${e.kind}] ${e.codeLabel} | ${e.detail} | ${e.deviceName}")
+                }
+            }
+            appendLine()
+            appendLine("--- 진단 로그 ---")
+            appendLine(DiagnosticLogBus.fullLogText().ifBlank { "(기록 없음)" })
+        }
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("LogiSwitch Diagnostics", report))
+        Toast.makeText(this, "진단 결과가 클립보드에 복사되었습니다", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun openAccessibilitySettings() {
+        startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+    }
+
+    private fun checkAccessibilityEnabled(): Boolean {
+        val expected = ComponentName(this, LogiSwitchAccessibilityService::class.java).flattenToString()
+        val enabledServices = Settings.Secure.getString(
+            contentResolver,
+            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+        ) ?: return false
+        return enabledServices.split(':').any { it.equals(expected, ignoreCase = true) }
+    }
+
+    private fun checkBtPermissionsGranted(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return true
+        return ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_SCAN) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun requestBtPermissions() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val needed = listOf(
+                Manifest.permission.BLUETOOTH_CONNECT,
+                Manifest.permission.BLUETOOTH_SCAN
+            ).filter {
+                ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+            }
+            if (needed.isNotEmpty()) {
+                btPermissionLauncher.launch(needed.toTypedArray())
+            }
+        }
+    }
+}
