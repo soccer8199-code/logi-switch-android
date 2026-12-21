@@ -35,6 +35,9 @@ class FollowKeyboardTriggerTest {
             clockMs = { nowMs }
         )
 
+        // Keyboard is genuinely connected as an OS input device first
+        assertTrue(coord.onKeyboardInputActive("InputDeviceAdded", null, "BT5.0Keyboard"))
+
         // 1. InputDeviceRemoved (no MAC, only cached name "BT5.0Keyboard") -> matches!
         val inputDecision = coord.evaluateDisconnect("InputDeviceRemoved", null, "BT5.0Keyboard")
         assertNotNull(inputDecision)
@@ -96,6 +99,7 @@ class FollowKeyboardTriggerTest {
             watchedName = "BT5.0Keyboard",
             targetHostIndex = AppPreferences.FOLLOW_TARGET_CYCLE
         )
+        assertTrue(coord.onKeyboardInputActive("InputDeviceAdded", null, "BT5.0Keyboard"))
         val decision = coord.evaluateDisconnect("InputDeviceRemoved", null, "BT5.0Keyboard")
         assertNotNull(decision)
         assertEquals(AppPreferences.FOLLOW_TARGET_CYCLE, decision!!.first)

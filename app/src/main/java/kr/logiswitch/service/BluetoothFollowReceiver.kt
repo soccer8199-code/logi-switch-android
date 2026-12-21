@@ -1,6 +1,7 @@
 package kr.logiswitch.service
 
 import android.annotation.SuppressLint
+import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothProfile
 import android.content.BroadcastReceiver
@@ -16,10 +17,13 @@ import kotlinx.coroutines.launch
 import kr.logiswitch.data.AppPreferences
 import kr.logiswitch.data.DiagnosticLogBus
 import kr.logiswitch.transport.DeviceDiscoveryManager
+import kr.logiswitch.transport.HidppLiveButtonManager
+import kr.logiswitch.transport.KeyboardReconnectHelper
 import kr.logiswitch.transport.SwitchCoordinator
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -27,6 +31,8 @@ import java.util.concurrent.atomic.AtomicLong
  *
  * - Matches by MAC address OR normalized external keyboard name (supporting dual-MAC BT5.0Keyboard).
  * - Strictly ignores built-in / POGO cover devices (e.g., Book Cover Keyboard, sec_touchpad_pogo).
+ * - Enforces [wasKeyboardInputActive] state guard so GATT reconnect probe failures (ACL_DISCONNECTED
+ *   when the keyboard was NOT actively connected as an OS HID input device) NEVER falsely switch the mouse.
  * - Deduplicates simultaneous InputDeviceRemoved + ACL_DISCONNECTED + HID_HOST_DISCONNECTED triggers
  *   via a single debounced timer + post-switch cooldown.
  */
@@ -46,14 +52,37 @@ class FollowTriggerCoordinator(
     )
 
     private val lastExecutedMs = AtomicLong(0L)
+    private val wasKeyboardInputActive = AtomicBoolean(false)
     private val cooldownMs = 3000L
 
-    fun matchesWatchedKeyboard(
+    fun isKeyboardInputActive(): Boolean = wasKeyboardInputActive.get()
+
+    /**
+     * Marks the watched keyboard as genuinely active as an OS input device.
+     * Only real HID input sources (InputDeviceAdded, HID_HOST_CONNECTED, InitialInputScan) should activate this;
+     * raw ACL_CONNECTED alone is ignored so a GATT reconnect probe cannot arm a false disconnect trigger.
+     */
+    fun onKeyboardInputActive(
+        source: String,
+        eventAddress: String?,
+        eventName: String?
+    ): Boolean {
+        if (source !in REAL_INPUT_ACTIVE_SOURCES) return false
+        val cfg = readConfig()
+        if (!matchesWatchedKeyboardIdentity(cfg, eventAddress, eventName)) return false
+        wasKeyboardInputActive.set(true)
+        return true
+    }
+
+    fun markKeyboardInputInactive() {
+        wasKeyboardInputActive.set(false)
+    }
+
+    fun matchesWatchedKeyboardIdentity(
         config: FollowConfig,
         eventAddress: String?,
         eventName: String?
     ): Boolean {
-        if (!config.enabled) return false
         if (!eventName.isNullOrBlank() && DeviceDiscoveryManager.isCoverOrTouchpadName(eventName)) {
             return false
         }
@@ -74,6 +103,15 @@ class FollowTriggerCoordinator(
         return false
     }
 
+    fun matchesWatchedKeyboard(
+        config: FollowConfig,
+        eventAddress: String?,
+        eventName: String?
+    ): Boolean {
+        if (!config.enabled) return false
+        return matchesWatchedKeyboardIdentity(config, eventAddress, eventName)
+    }
+
     /**
      * Evaluates a disconnect event. Returns the targetHostIndex to schedule, or null if skipped.
      */
@@ -91,6 +129,10 @@ class FollowTriggerCoordinator(
             if (!eventName.isNullOrBlank() && !DeviceDiscoveryManager.isCoverOrTouchpadName(eventName)) {
                 DiagnosticLogBus.log("FOLLOW", "[$source] 스킵(대상 불일치): $label != ${cfg.watchedName}")
             }
+            return null
+        }
+        if (!wasKeyboardInputActive.get()) {
+            DiagnosticLogBus.log("FOLLOW", "[$source] 스킵(실제 키보드 입력 연결 상태가 아니었음 — 재연결 프로브 무시)")
             return null
         }
         val target = cfg.targetHostIndex
@@ -115,6 +157,7 @@ class FollowTriggerCoordinator(
             return false to "중복 실행 방지"
         }
         lastExecutedMs.set(now)
+        wasKeyboardInputActive.set(false)
         val cfg = readConfig()
         val isCycle = targetHostIndex == AppPreferences.FOLLOW_TARGET_CYCLE
 
@@ -157,19 +200,43 @@ class FollowTriggerCoordinator(
     }
 
     companion object {
+        private val REAL_INPUT_ACTIVE_SOURCES = setOf(
+            "InputDeviceAdded",
+            "HID_HOST_CONNECTED",
+            "InitialInputScan"
+        )
+
         private fun normalizeName(raw: String?): String =
             raw?.lowercase()?.replace(Regex("[^a-z0-9가-힣]"), "").orEmpty()
     }
 }
 
 /**
- * Listens for external Bluetooth keyboard (e.g., 한무무 / BT5.0Keyboard) ACL & HID Host disconnect events.
+ * Listens for external Bluetooth keyboard (e.g., 한무무 / BT5.0Keyboard) ACL, HID Host,
+ * and Bluetooth adapter state events.
  */
 class BluetoothFollowReceiver : BroadcastReceiver() {
 
     @SuppressLint("MissingPermission")
     override fun onReceive(context: Context, intent: Intent) {
         val action = intent.action ?: return
+
+        if (action == BluetoothAdapter.ACTION_STATE_CHANGED) {
+            val state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
+            when (state) {
+                BluetoothAdapter.STATE_ON -> {
+                    KeyboardReconnectHelper.onBluetoothTurnedOn(
+                        context = context.applicationContext,
+                        isWatchedKeyboardHidConnected = FollowKeyboardController.isWatchedKeyboardInputActive()
+                    )
+                }
+                BluetoothAdapter.STATE_OFF, BluetoothAdapter.STATE_TURNING_OFF -> {
+                    KeyboardReconnectHelper.onBluetoothTurnedOff()
+                }
+            }
+            return
+        }
+
         val device: BluetoothDevice? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
         } else {
@@ -187,8 +254,13 @@ class BluetoothFollowReceiver : BroadcastReceiver() {
         when (action) {
             BluetoothDevice.ACTION_ACL_CONNECTED -> {
                 DeviceDiscoveryManager.onAclConnectionChanged(device.address, true)
-                kr.logiswitch.transport.HidppLiveButtonManager.onLogitechDeviceReturned(
+                HidppLiveButtonManager.onLogitechDeviceReturned(
                     context.applicationContext, device.address, devName
+                )
+                KeyboardReconnectHelper.onLogitechMouseReturned(
+                    context = context.applicationContext,
+                    mouseName = devName,
+                    isWatchedKeyboardHidConnected = FollowKeyboardController.isWatchedKeyboardInputActive()
                 )
                 FollowKeyboardController.onKeyboardConnected(
                     context = context.applicationContext,
@@ -218,6 +290,14 @@ class BluetoothFollowReceiver : BroadcastReceiver() {
                     )
                 } else if (state == BluetoothProfile.STATE_CONNECTED) {
                     DeviceDiscoveryManager.onAclConnectionChanged(device.address, true)
+                    HidppLiveButtonManager.onLogitechDeviceReturned(
+                        context.applicationContext, device.address, devName
+                    )
+                    KeyboardReconnectHelper.onLogitechMouseReturned(
+                        context = context.applicationContext,
+                        mouseName = devName,
+                        isWatchedKeyboardHidConnected = FollowKeyboardController.isWatchedKeyboardInputActive()
+                    )
                     FollowKeyboardController.onKeyboardConnected(
                         context = context.applicationContext,
                         source = "HID_HOST_CONNECTED",
@@ -241,31 +321,63 @@ object FollowKeyboardController {
     @Volatile
     private var pendingJob: Job? = null
 
-    private fun buildCoordinator(context: Context): FollowTriggerCoordinator {
-        val appCtx = context.applicationContext
-        return FollowTriggerCoordinator(
-            readConfig = {
-                val prefs = AppPreferences(appCtx)
-                val liveCur = kr.logiswitch.transport.HidppLiveButtonManager.currentHostIndex.value
-                    ?: prefs.confirmedHostIndex
-                    ?: prefs.localDeviceChannelIndex
-                val liveCount = kr.logiswitch.transport.HidppLiveButtonManager.hostCount.value.coerceIn(2, 3)
-                FollowTriggerCoordinator.FollowConfig(
-                    enabled = prefs.followKeyboardEnabled,
-                    watchedAddress = prefs.followKeyboardAddress,
-                    watchedName = prefs.followKeyboardName,
-                    targetHostIndex = prefs.followTargetHostIndex,
-                    debounceMs = prefs.followDebounceMs,
-                    currentHostIndex = liveCur,
-                    hostCount = liveCount
-                )
-            },
-            executeSwitch = { resolvedTargetHostIndex, _ ->
-                val sc = SwitchCoordinator(appCtx)
-                val outcome = sc.switchToHostDetailed(resolvedTargetHostIndex, useGroup = false)
-                outcome.feedback.succeeded to outcome.feedback.title
-            }
+    @Volatile
+    private var persistentCoordinator: FollowTriggerCoordinator? = null
+
+    private fun getCoordinator(context: Context): FollowTriggerCoordinator {
+        val existing = persistentCoordinator
+        if (existing != null) return existing
+        synchronized(this) {
+            persistentCoordinator?.let { return it }
+            val appCtx = context.applicationContext
+            val created = FollowTriggerCoordinator(
+                readConfig = { readCurrentConfig(appCtx) },
+                executeSwitch = { resolvedTargetHostIndex, _ ->
+                    val sc = SwitchCoordinator(appCtx)
+                    val outcome = sc.switchToHostDetailed(resolvedTargetHostIndex, useGroup = false)
+                    outcome.feedback.succeeded to outcome.feedback.title
+                }
+            )
+            persistentCoordinator = created
+            return created
+        }
+    }
+
+    private fun readCurrentConfig(appCtx: Context): FollowTriggerCoordinator.FollowConfig {
+        val prefs = AppPreferences(appCtx)
+        val liveCur = HidppLiveButtonManager.currentHostIndex.value
+            ?: prefs.confirmedHostIndex
+            ?: prefs.localDeviceChannelIndex
+        val liveCount = HidppLiveButtonManager.hostCount.value.coerceIn(2, 3)
+        return FollowTriggerCoordinator.FollowConfig(
+            enabled = prefs.followKeyboardEnabled,
+            watchedAddress = prefs.followKeyboardAddress,
+            watchedName = prefs.followKeyboardName,
+            targetHostIndex = prefs.followTargetHostIndex,
+            debounceMs = prefs.followDebounceMs,
+            currentHostIndex = liveCur,
+            hostCount = liveCount
         )
+    }
+
+    fun isWatchedKeyboardInputActive(): Boolean =
+        persistentCoordinator?.isKeyboardInputActive() == true
+
+    /**
+     * Synchronizes [wasKeyboardInputActive] from live InputManager keyboard names
+     * (e.g., on AccessibilityService connect or Activity device refresh).
+     */
+    fun syncInitialConnectedKeyboards(context: Context, connectedKeyboardNames: Collection<String>) {
+        val engine = getCoordinator(context)
+        val cfg = readCurrentConfig(context.applicationContext)
+        val matched = connectedKeyboardNames.firstOrNull { name ->
+            engine.matchesWatchedKeyboardIdentity(cfg, null, name)
+        }
+        if (matched != null) {
+            engine.onKeyboardInputActive("InitialInputScan", null, matched)
+        } else if (pendingJob?.isActive != true) {
+            engine.markKeyboardInputInactive()
+        }
     }
 
     fun onKeyboardDisconnected(
@@ -274,17 +386,31 @@ object FollowKeyboardController {
         eventAddress: String?,
         eventName: String?
     ) {
-        val engine = buildCoordinator(context)
-        val decision = engine.evaluateDisconnect(source, eventAddress, eventName) ?: return
-        val (targetHost, debounceMs) = decision
-        val label = eventName?.takeIf { it.isNotBlank() } ?: AppPreferences(context).followKeyboardName
-        val targetLabel = if (targetHost == AppPreferences.FOLLOW_TARGET_CYCLE) "순환" else "${targetHost + 1}번"
+        val appCtx = context.applicationContext
+        val engine = getCoordinator(appCtx)
+        val cfg = readCurrentConfig(appCtx)
+        val label = eventName?.takeIf { it.isNotBlank() } ?: AppPreferences(appCtx).followKeyboardName
 
-        // If a pending switch is already queued, keep it without resetting infinitely across multiple sources
-        if (pendingJob?.isActive == true) {
+        // If a pending switch is already queued for this departure, deduplicate cleanly
+        if (pendingJob?.isActive == true && engine.matchesWatchedKeyboardIdentity(cfg, eventAddress, eventName)) {
+            val targetLabel = if (cfg.targetHostIndex == AppPreferences.FOLLOW_TARGET_CYCLE) "순환" else "${(cfg.targetHostIndex ?: 0) + 1}번"
             DiagnosticLogBus.log("FOLLOW", "[$source] '$label' 이탈 추가 확인 (이미 ${targetLabel} 전환 예약 중)")
             return
         }
+
+        val wasActiveBefore = engine.isKeyboardInputActive()
+        val isWatched = engine.matchesWatchedKeyboardIdentity(cfg, eventAddress, eventName)
+        val decision = engine.evaluateDisconnect(source, eventAddress, eventName)
+
+        if (wasActiveBefore && isWatched) {
+            engine.markKeyboardInputInactive()
+            // Schedule 3.5s grace period -> passive autoConnect=true standby
+            KeyboardReconnectHelper.onKeyboardDeparted(appCtx, eventAddress, label)
+        }
+
+        if (decision == null) return
+        val (targetHost, debounceMs) = decision
+        val targetLabel = if (targetHost == AppPreferences.FOLLOW_TARGET_CYCLE) "순환" else "${targetHost + 1}번"
 
         DiagnosticLogBus.log("FOLLOW", "[$source] '$label' 이탈 감지 → ${debounceMs}ms 디바운스 후 $targetLabel 자동 전환 예약")
         pendingJob = scope.launch {
@@ -300,23 +426,25 @@ object FollowKeyboardController {
         eventAddress: String?,
         eventName: String?
     ) {
-        val prefs = AppPreferences(context)
-        val cfg = FollowTriggerCoordinator.FollowConfig(
-            enabled = prefs.followKeyboardEnabled,
-            watchedAddress = prefs.followKeyboardAddress,
-            watchedName = prefs.followKeyboardName,
-            targetHostIndex = prefs.followTargetHostIndex,
-            debounceMs = prefs.followDebounceMs
-        )
-        val engine = buildCoordinator(context)
-        if (!engine.matchesWatchedKeyboard(cfg, eventAddress, eventName)) return
-        val label = eventName ?: prefs.followKeyboardName
-        if (cancelPending()) {
-            val msg = "[$source] '$label' 재연결됨 → 예약된 자동 호스트 전환 취소"
-            DiagnosticLogBus.log("FOLLOW", msg)
-            DiagnosticLogBus.setLastFollowStatus(msg)
+        val appCtx = context.applicationContext
+        val engine = getCoordinator(appCtx)
+        val cfg = readCurrentConfig(appCtx)
+        if (!engine.matchesWatchedKeyboardIdentity(cfg, eventAddress, eventName)) return
+        val label = eventName ?: AppPreferences(appCtx).followKeyboardName
+
+        val activatedRealHid = engine.onKeyboardInputActive(source, eventAddress, eventName)
+        if (activatedRealHid) {
+            KeyboardReconnectHelper.onKeyboardHidConfirmed(appCtx, label)
+            if (cancelPending()) {
+                val msg = "[$source] '$label' 재연결됨 → 예약된 자동 호스트 전환 취소"
+                DiagnosticLogBus.log("FOLLOW", msg)
+                DiagnosticLogBus.setLastFollowStatus(msg)
+            } else {
+                DiagnosticLogBus.log("FOLLOW", "[$source] 감시 키보드 '$label' HID 입력 연결 감지")
+            }
         } else {
-            DiagnosticLogBus.log("FOLLOW", "[$source] 감시 키보드 '$label' 연결 감지")
+            // ACL_CONNECTED alone: do NOT arm wasKeyboardInputActive so GATT probe failures cannot trigger follow switch
+            DiagnosticLogBus.log("FOLLOW", "[$source] 감시 키보드 '$label' BLE ACL 연결 감지 (HID 입력 대기)")
         }
     }
 
@@ -328,7 +456,7 @@ object FollowKeyboardController {
             return
         }
         scope.launch {
-            val engine = buildCoordinator(context)
+            val engine = getCoordinator(context)
             val (ok, detail) = engine.executeNow("수동 테스트", prefs.followKeyboardName, target)
             onComplete(ok, detail)
         }

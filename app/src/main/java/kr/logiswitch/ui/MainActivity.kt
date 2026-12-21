@@ -1,6 +1,7 @@
 package kr.logiswitch.ui
 
 import android.Manifest
+import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.content.BroadcastReceiver
 import android.content.ClipData
@@ -82,10 +83,12 @@ import kr.logiswitch.data.HidppControlCapability
 import kr.logiswitch.data.LogiDeviceEntry
 import kr.logiswitch.data.MappedAction
 import kr.logiswitch.data.SwitchExecutionFeedback
+import kr.logiswitch.service.FollowKeyboardController
 import kr.logiswitch.service.LogiSwitchAccessibilityService
 import kr.logiswitch.transport.BleHidppTransport
 import kr.logiswitch.transport.DeviceDiscoveryManager
 import kr.logiswitch.transport.HidppLiveButtonManager
+import kr.logiswitch.transport.KeyboardReconnectHelper
 import kr.logiswitch.transport.SwitchCoordinator
 import kr.logiswitch.transport.UsbHidppTransport
 import kr.logiswitch.ui.screens.ButtonsScreen
@@ -120,6 +123,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
     private var followKeyboardEnabled by mutableStateOf(false)
     private var followKeyboardName by mutableStateOf("선택된 키보드 없음")
     private var followTargetHostIndex by mutableStateOf<Int?>(null)
+    private var keyboardAutoReconnectEnabled by mutableStateOf(false)
     private var groupSwitchMode by mutableStateOf(false)
 
     private var remapEnabled by mutableStateOf(true)
@@ -175,6 +179,23 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
     private val btAclReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             val action = intent.action ?: return
+            if (action == BluetoothAdapter.ACTION_STATE_CHANGED) {
+                val state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
+                when (state) {
+                    BluetoothAdapter.STATE_ON -> {
+                        KeyboardReconnectHelper.onBluetoothTurnedOn(
+                            this@MainActivity,
+                            isWatchedKeyboardHidConnected = FollowKeyboardController.isWatchedKeyboardInputActive()
+                        )
+                        refreshDevicesAsync()
+                    }
+                    BluetoothAdapter.STATE_OFF, BluetoothAdapter.STATE_TURNING_OFF -> {
+                        KeyboardReconnectHelper.onBluetoothTurnedOff()
+                        refreshDevicesAsync()
+                    }
+                }
+                return
+            }
             val dev: BluetoothDevice? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
             } else {
@@ -191,6 +212,11 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                     BluetoothDevice.ACTION_ACL_CONNECTED -> {
                         DeviceDiscoveryManager.onAclConnectionChanged(dev.address, true)
                         HidppLiveButtonManager.onLogitechDeviceReturned(this@MainActivity, dev.address, devName)
+                        KeyboardReconnectHelper.onLogitechMouseReturned(
+                            this@MainActivity,
+                            mouseName = devName,
+                            isWatchedKeyboardHidConnected = FollowKeyboardController.isWatchedKeyboardInputActive()
+                        )
                     }
                     BluetoothDevice.ACTION_ACL_DISCONNECTED ->
                         DeviceDiscoveryManager.onAclConnectionChanged(dev.address, false)
@@ -224,6 +250,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
             IntentFilter().apply {
                 addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
                 addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
+                addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
             },
             ContextCompat.RECEIVER_EXPORTED
         )
@@ -321,6 +348,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
         val discoveredControls by HidppLiveButtonManager.discoveredControls.collectAsState()
         val liveVerifiedCap by HidppLiveButtonManager.verifiedCapability.collectAsState()
         val liveCurrentHost by HidppLiveButtonManager.currentHostIndex.collectAsState()
+        val kbReconnectStatus by KeyboardReconnectHelper.status.collectAsState()
         val effectiveCapability = if (liveVerifiedCap != HidppControlCapability.UNKNOWN) liveVerifiedCap else hidppCapability
         val effectiveConfirmedHost = liveCurrentHost ?: confirmedHostIndex
         val a11yActive = isAccessibilityEnabled || a11yLive
@@ -373,6 +401,8 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                     followKeyboardName = followKeyboardName,
                     followTargetHostIndex = followTargetHostIndex,
                     lastFollowStatus = lastFollowStatus,
+                    keyboardAutoReconnectEnabled = keyboardAutoReconnectEnabled,
+                    keyboardReconnectStatus = kbReconnectStatus,
                     groupSwitchMode = groupSwitchMode,
                     onRefreshDevices = {
                         refreshDevicesAsync()
@@ -394,10 +424,12 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                         }
                         prefs.followKeyboardEnabled = enabled
                         followKeyboardEnabled = enabled
-                        DiagnosticLogBus.log("FOLLOW", "UI 설정 변경: 따라가기=${if (enabled) "ON" else "OFF"}, 감시=${prefs.followKeyboardName}, 목표=${prefs.followTargetHostIndex}")
+                        keyboardAutoReconnectEnabled = prefs.keyboardAutoReconnectEnabled
+                        DiagnosticLogBus.log("FOLLOW", "UI 설정 변경: 따라가기=${if (enabled) "ON" else "OFF"}, 감시=${prefs.followKeyboardName}, 목표=${prefs.followTargetHostIndex}, 재연결보조=$keyboardAutoReconnectEnabled")
                         if (enabled && prefs.followKeyboardAddress == null) {
                             showFollowKeyboardDialog = true
                         }
+                        syncKeyboardReconnectWithSnapshot(snapshot)
                     },
                     onPickFollowKeyboard = { showFollowKeyboardDialog = true },
                     onSelectFollowTargetHost = { idx ->
@@ -408,11 +440,25 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                     },
                     onTestFollowSwitch = {
                         Toast.makeText(this, "따라가기 전환 동작 테스트 중...", Toast.LENGTH_SHORT).show()
-                        kr.logiswitch.service.FollowKeyboardController.testFollowSwitchNow(this) { ok, msg ->
+                        FollowKeyboardController.testFollowSwitchNow(this) { ok, msg ->
                             runOnUiThread {
                                 Toast.makeText(this, if (ok) "테스트 성공: $msg" else "테스트 결과: $msg", Toast.LENGTH_LONG).show()
                             }
                         }
+                    },
+                    onToggleKeyboardAutoReconnect = { enabled ->
+                        prefs.keyboardAutoReconnectEnabled = enabled
+                        keyboardAutoReconnectEnabled = enabled
+                        DiagnosticLogBus.log("KB-RECONNECT", "UI 설정 변경: 한무무 자동 재연결 보조=${if (enabled) "ON" else "OFF"}")
+                        if (enabled && prefs.followKeyboardAddress == null) {
+                            showFollowKeyboardDialog = true
+                        }
+                        syncKeyboardReconnectWithSnapshot(snapshot)
+                    },
+                    onTriggerKeyboardReconnectNow = {
+                        val watchedConnected = isWatchedKeyboardConnectedInSnapshot(snapshot)
+                        val (_, msg) = KeyboardReconnectHelper.triggerManualReconnectNow(this, watchedConnected)
+                        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
                     },
                     onToggleGroupSwitchMode = { enabled ->
                         prefs.groupSwitchMode = enabled
@@ -525,6 +571,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                     followKeyboardName = chosen.displayName
                     DiagnosticLogBus.log("FOLLOW", "감시 키보드 지정: ${chosen.displayName} (${chosen.bleAddress})")
                     showFollowKeyboardDialog = false
+                    syncKeyboardReconnectWithSnapshot(snapshot)
                 },
                 onDismiss = { showFollowKeyboardDialog = false }
             )
@@ -729,6 +776,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
         followKeyboardEnabled = prefs.followKeyboardEnabled
         followKeyboardName = prefs.followKeyboardName
         followTargetHostIndex = prefs.followTargetHostIndex
+        keyboardAutoReconnectEnabled = prefs.keyboardAutoReconnectEnabled
         groupSwitchMode = prefs.groupSwitchMode
         remapEnabled = prefs.remapEnabled
         reloadButtonActions()
@@ -757,6 +805,22 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
 
     private fun findConnectedLogiBleAddress(): String? {
         return snapshot.connectedPeripherals.firstOrNull { it.isLogitech && !it.bleAddress.isNullOrBlank() }?.bleAddress
+    }
+
+    private fun isWatchedKeyboardConnectedInSnapshot(snap: DeviceDiscoverySnapshot): Boolean {
+        val watchedAddr = prefs.followKeyboardAddress?.trim()
+        val watchedName = prefs.followKeyboardName.trim()
+        return snap.connectedPeripherals.any { dev ->
+            (!watchedAddr.isNullOrEmpty() && watchedAddr.equals(dev.bleAddress, ignoreCase = true)) ||
+                (watchedName.isNotEmpty() && watchedName != "선택된 키보드 없음" && dev.displayName.equals(watchedName, ignoreCase = true))
+        }
+    }
+
+    private fun syncKeyboardReconnectWithSnapshot(snap: DeviceDiscoverySnapshot) {
+        KeyboardReconnectHelper.syncFromPreferences(
+            context = this,
+            isWatchedKeyboardHidConnected = isWatchedKeyboardConnectedInSnapshot(snap)
+        )
     }
 
     private fun completeCapturedKey(keyCode: Int, keyName: String) {
@@ -789,6 +853,11 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                         deviceName = logiEntry.displayName
                     )
                 }
+                val connectedKbNames = snap.connectedPeripherals
+                    .filter { it.deviceRole == kr.logiswitch.data.DeviceRole.KEYBOARD }
+                    .map { it.displayName }
+                FollowKeyboardController.syncInitialConnectedKeyboards(this@MainActivity, connectedKbNames)
+                syncKeyboardReconnectWithSnapshot(snap)
             }.onFailure { t ->
                 DiagnosticLogBus.log("SCAN", "기기 새로고침 예외(${t.javaClass.simpleName}): ${t.message}")
             }
@@ -985,6 +1054,8 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
             appendLine("연결된 외부 기기: ${snapshot.connectedPeripherals.joinToString { "${it.displayName}(${it.transportKind.shortBadge})" }.ifEmpty { "없음" }}")
             appendLine("커버/내장 입력장치: ${snapshot.coverAndTouchpadDevices.joinToString { it.displayName }.ifEmpty { "없음" }}")
             appendLine("대기 중 기기: ${snapshot.disconnectedPeripherals.joinToString { it.displayName }.ifEmpty { "없음" }}")
+            val kbStatus = KeyboardReconnectHelper.status.value
+            appendLine("한무무 자동 재연결 보조: 활성=${prefs.keyboardAutoReconnectEnabled}, 상태=${kbStatus.state.badgeKo}, 최근결과=${kbStatus.lastResult ?: "없음"}")
             val activeKeyMappings = buttonActions.filterValues { it != MappedAction.NONE }
                 .entries.joinToString { (code, act) -> "${KeyEvent.keyCodeToString(code)}->${act.key}" }
             val activeCidMappings = cidActions.filterValues { it != MappedAction.NONE }

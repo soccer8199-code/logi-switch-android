@@ -190,6 +190,16 @@ class AppPreferences(context: Context) {
         get() = prefs.getLong(KEY_FOLLOW_DEBOUNCE_MS, 1500L).coerceIn(300L, 10000L)
         set(value) = prefs.edit().putLong(KEY_FOLLOW_DEBOUNCE_MS, value.coerceIn(300L, 10000L)).apply()
 
+    // --- External BT Keyboard Auto-Reconnect Helper (Experimental) ---
+    // Defaults to ON together with followKeyboardEnabled unless explicitly toggled OFF.
+    var keyboardAutoReconnectEnabled: Boolean
+        get() = if (prefs.contains(KEY_KB_AUTO_RECONNECT_ENABLED)) {
+            prefs.getBoolean(KEY_KB_AUTO_RECONNECT_ENABLED, false)
+        } else {
+            followKeyboardEnabled
+        }
+        set(value) = prefs.edit().putBoolean(KEY_KB_AUTO_RECONNECT_ENABLED, value).apply()
+
     companion object {
         const val FOLLOW_TARGET_CYCLE = 3
         val DEFAULT_CHANNEL_NAMES = listOf("채널 1", "채널 2", "채널 3")
@@ -212,5 +222,6 @@ class AppPreferences(context: Context) {
         private const val KEY_FOLLOW_KB_NAME = "follow_kb_name"
         private const val KEY_FOLLOW_TARGET_HOST_V2 = "follow_target_host_v2"
         private const val KEY_FOLLOW_DEBOUNCE_MS = "follow_debounce_ms"
+        private const val KEY_KB_AUTO_RECONNECT_ENABLED = "kb_auto_reconnect_enabled"
     }
 }
